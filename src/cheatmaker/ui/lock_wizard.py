@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QMenu,
     QPushButton,
     QVBoxLayout,
 )
@@ -21,7 +24,7 @@ from cheatmaker.core.locker import (
     verify_original,
 )
 from cheatmaker.errors import ConsoleBusy
-from cheatmaker.ui import hints
+from cheatmaker.ui import copying, hints
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.player_only_dialog import PlayerOnlyDialog
 
@@ -29,10 +32,17 @@ WATCH_SECONDS = 30.0
 
 
 class LockWizard(QDialog):
-    def __init__(self, ctl: Controller, source: Cheat, parent=None) -> None:
+    def __init__(
+        self,
+        ctl: Controller,
+        source: Cheat,
+        parent=None,
+        open_in_pro_code: Callable[[int], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Lock it: {source.name}")
         self.ctl, self.source = ctl, source
+        self.open_in_pro_code: Callable[[int], None] = open_in_pro_code or (lambda addr: None)
         self.writers: list[Writer] = []
         self.candidate: Cheat | None = None
         self.result_cheat: Cheat | None = None
@@ -45,6 +55,7 @@ class LockWizard(QDialog):
         self.test_btn = QPushButton("Test it")
         self.test_all_btn = QPushButton("Test all at once")
         self.player_btn = QPushButton("Player only...")
+        self.pro_btn = QPushButton(hints.OPEN_IN_PRO_CODE)
         self.keep_btn = QPushButton("Keep it")
         self.cancel_btn = QPushButton("Cancel")
         row = QHBoxLayout()
@@ -52,6 +63,7 @@ class LockWizard(QDialog):
             self.test_btn,
             self.test_all_btn,
             self.player_btn,
+            self.pro_btn,
             self.keep_btn,
             self.cancel_btn,
         ):
@@ -67,10 +79,13 @@ class LockWizard(QDialog):
         self.test_btn.clicked.connect(self.do_test)
         self.test_all_btn.clicked.connect(self.do_test_all)
         self.player_btn.clicked.connect(self.do_player_only)
+        self.pro_btn.clicked.connect(self.do_open_in_pro)
         self.keep_btn.clicked.connect(self.do_keep)
         self.cancel_btn.clicked.connect(self.reject)
         self.options.currentRowChanged.connect(lambda _r: self._pick())
         self.show_code.toggled.connect(lambda _on: self._fill())
+        copying.install_copy_shortcut(self.options, self.copy_selected)
+        copying.bind_context_menu(self.options, self._build_menu)
         self._update()
 
     def _update(self) -> None:
@@ -78,7 +93,31 @@ class LockWizard(QDialog):
         self.test_btn.setEnabled(has)
         self.test_all_btn.setEnabled(sum(1 for w in self.writers if not (w.unsafe or w.shared)) > 1)
         self.player_btn.setEnabled(has)
+        self.pro_btn.setEnabled(has)
         self.keep_btn.setEnabled(has and self.candidate is not None and self.candidate.enabled)
+
+    def copy_selected(self) -> None:
+        row = self.options.currentRow()
+        if row < 0 or row >= len(self.writers):
+            return
+        w = self.writers[row]
+        if copying.copy_text(f"{w.address:#x}\t{w.text}"):
+            self.ctl.message.emit("Copied writer instruction.")
+
+    def _build_menu(self, menu: QMenu) -> None:
+        row = self.options.currentRow()
+        if row < 0 or row >= len(self.writers):
+            return
+        menu.addAction(hints.COPY_SELECTED, self.copy_selected)
+        menu.addAction(hints.OPEN_IN_PRO_CODE, self.do_open_in_pro)
+
+    def do_open_in_pro(self) -> None:
+        row = self.options.currentRow()
+        if row < 0 or row >= len(self.writers):
+            return
+        addr = self.writers[row].address
+        self.reject()
+        self.open_in_pro_code(addr)
 
     def do_start(self) -> None:
         loc = self.source.locations[0]

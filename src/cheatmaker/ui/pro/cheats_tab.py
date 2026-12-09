@@ -26,8 +26,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -35,25 +37,31 @@ from PySide6.QtWidgets import (
 )
 
 from cheatmaker.core.cheats import Cheat
+from cheatmaker.core.locker import MAX_INSN
+from cheatmaker.core.pro import compare as pc_compare
 from cheatmaker.core.pro import compile as pc_compile
-from cheatmaker.core.pro import importer, sites
+from cheatmaker.core.pro import importer, patch, sites
 from cheatmaker.core.pro.addresses import parse_place
 from cheatmaker.core.pro.asm import Assembler
 from cheatmaker.core.pro.asm_text import adopt
 from cheatmaker.core.pro.badge import badge
+from cheatmaker.core.pro.journal import WriteJournal
 from cheatmaker.core.pro.model import ProCheat, ProEntry, Variable, new_cheat_id
 from cheatmaker.core.values import ValueType
+from cheatmaker.ui import copying
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.pro import hints
 from cheatmaker.ui.pro.cave_editor import CaveEditor
 from cheatmaker.ui.pro.export_dialog import ExportDialog
 from cheatmaker.ui.pro.import_dialog import ImportDialog
+from cheatmaker.ui.pro.patch_dialog import PatchDialog
+from cheatmaker.ui.pro.patch_entry_view import PatchEntryView
 from cheatmaker.ui.pro.tab import ProMessages, ProTab
 from cheatmaker.ui.tasks import TaskRunner
 
 log = logging.getLogger(__name__)
 
-VAR_NAME, VAR_TYPE, VAR_VALUE, VAR_COMMENT, VAR_IN_FILE = range(5)
+VAR_NAME, VAR_TYPE, VAR_VALUE, VAR_COMMENT, VAR_IN_FILE, VAR_WRITABLE = range(6)
 VAR_TYPES = tuple(ValueType)
 
 
@@ -103,17 +111,21 @@ class CheatsTab(ProTab):
         assembler: Assembler | None,
         save: Callable[[], None],
         msgs: ProMessages | None = None,
+        journal: WriteJournal | None = None,
     ) -> None:
         super().__init__(ctl, tasks, msgs)
         self.assembler = assembler
         self.save = save  # stores Pro sources in the .cmproj (FindAgain.save)
-        self.writer = pc_compile.ProWriter(ctl.session, warn=self.msgs.say)
+        self.journal = journal
+        self.writer = pc_compile.ProWriter(ctl.session, warn=self.msgs.say, journal=journal)
         self.sleep: Callable[[float], None] = time.sleep
         self.ask_text: Callable[[str, str, str], str | None] = self._ask_text
         self.pick_file: Callable[[], str] = self._pick_file
         self.exec_dialog: Callable[[object], object] = lambda d: d.exec()
         # "Make a cave at its writer" in the export dialog: the Watch tab (set by the window)
         self.watch: Callable[[list], None] = lambda targets: None
+        self.show_code: Callable[[int], None] = lambda addr: None
+        self.confirm_unsafe: Callable[[str], bool] = self._confirm_unsafe
         self.busy = False
         self.preview: ProCheat | None = None  # a guided cheat as it would be adopted
         self.preview_why = ""  # why a guided cheat can't be adopted
@@ -137,15 +149,24 @@ class CheatsTab(ProTab):
         self.entries = QListWidget()
         self.add_cave_btn = QPushButton("Add cave...")
         self.add_nop_btn = QPushButton("Add NOP...")
+        self.add_patch_btn = QPushButton(hints.ADD_PATCH_BTN)
         self.remove_entry_btn = QPushButton("Remove entry")
-        self.vars = QTableWidget(0, 5)
-        self.vars.setHorizontalHeaderLabels(["Name", "Type", "Value", "Comment", "In file"])
+        self.vars = QTableWidget(0, 6)
+        self.vars.setHorizontalHeaderLabels(
+            ["Name", "Type", "Value", "Comment", "In file", "Writable"]
+        )
         self.add_var_btn = QPushButton("Add variable")
         self.remove_var_btn = QPushButton("Remove variable")
         self.editor = CaveEditor(ctl, tasks, self.msgs)
         self.editor.assembler = assembler
         self.editor.on_build = self.build_entry
         self.editor.others = self._others_rooms
+        self.patch_view = PatchEntryView(self.msgs)
+        self.patch_view.on_show_code = self._show_entry_code
+        self.patch_view.on_edit = self.edit_patch_entry
+        self.editor_stack = QStackedWidget()
+        self.editor_stack.addWidget(self.editor)
+        self.editor_stack.addWidget(self.patch_view)
 
         left = QWidget()
         ll = QVBoxLayout(left)
@@ -164,10 +185,10 @@ class CheatsTab(ProTab):
         ml.addWidget(QLabel("Entries"))
         ml.addWidget(self.entries, 1)
         row = QHBoxLayout()
-        for w in (self.add_cave_btn, self.add_nop_btn, self.remove_entry_btn):
+        for w in (self.add_cave_btn, self.add_nop_btn, self.add_patch_btn, self.remove_entry_btn):
             row.addWidget(w)
         ml.addLayout(row)
-        ml.addWidget(QLabel("Variables (constants in the cave)"))
+        ml.addWidget(QLabel("Variables"))
         ml.addWidget(self.vars, 1)
         row = QHBoxLayout()
         row.addWidget(self.add_var_btn)
@@ -176,7 +197,7 @@ class CheatsTab(ProTab):
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(mid)
-        split.addWidget(self.editor)
+        split.addWidget(self.editor_stack)
         split.setStretchFactor(2, 2)
         lay = QVBoxLayout(self.body)
         lay.addWidget(self.hint)
@@ -192,6 +213,7 @@ class CheatsTab(ProTab):
         self.export_btn.clicked.connect(self.do_export)
         self.add_cave_btn.clicked.connect(lambda: self.do_add_entry("cave"))
         self.add_nop_btn.clicked.connect(lambda: self.do_add_entry("nop"))
+        self.add_patch_btn.clicked.connect(self.do_add_patch)
         self.remove_entry_btn.clicked.connect(self.do_remove_entry)
         self.add_var_btn.clicked.connect(self.do_add_variable)
         self.remove_var_btn.clicked.connect(self.do_remove_variable)
@@ -319,20 +341,52 @@ class CheatsTab(ProTab):
                 Qt.CheckState.Checked if pc.editable == v.name else Qt.CheckState.Unchecked
             )
             self.vars.setItem(k, VAR_IN_FILE, infile)
+            writable = QTableWidgetItem()
+            writable.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            writable.setCheckState(Qt.CheckState.Checked if v.writable else Qt.CheckState.Unchecked)
+            if v.slot is not None:
+                writable.setToolTip(f"eboot.bin+{v.slot:#x}")
+            self.vars.setItem(k, VAR_WRITABLE, writable)
         self.vars.blockSignals(False)
 
     def selected_entry(self) -> ProEntry | None:
         pc, row = self.pc, self.entries.currentRow()
         return pc.entries[row] if pc is not None and 0 <= row < len(pc.entries) else None
 
+    def _confirm_unsafe(self, detail: str) -> bool:
+        ans = QMessageBox.question(
+            self,
+            hints.UNSAFE_NOP_TITLE,
+            detail,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _show_entry_code(self, offset: int) -> None:
+        game = self.game
+        if game is not None:
+            self.show_code(game.module_base + offset)
+
     def _select_entry(self) -> None:
         c = self.selected()
-        read_only = c is None or c.pro is None or c.enabled  # its bytes are in the game
-        self.editor.set_entry(self.pc, self.selected_entry(), read_only=read_only)
+        entry = self.selected_entry()
+        read_only = c is None or c.pro is None or c.enabled or self.busy  # bytes may be in game
+        self.editor.set_entry(self.pc, entry, read_only=read_only)
         if c is not None and c.pro is None:
             self.editor.error.setText(
                 hints.GUIDED_PREVIEW if self.preview is not None else self.preview_why
             )
+        show_patch = (
+            entry is not None
+            and entry.kind in ("nop", "bytes")
+            and (c is None or c.pro is not None or self.preview is not None)
+        )
+        if show_patch:
+            self.patch_view.set_entry(entry, self.game, read_only=read_only)
+            self.editor_stack.setCurrentWidget(self.patch_view)
+        else:
+            self.editor_stack.setCurrentWidget(self.editor)
         self._update_buttons()
 
     def _update_buttons(self) -> None:
@@ -348,6 +402,7 @@ class CheatsTab(ProTab):
         self.new_btn.setEnabled(has_asm and self.running and not self.busy)
         self.add_cave_btn.setEnabled(off and has_asm and self.running)
         self.add_nop_btn.setEnabled(off and self.running)
+        self.add_patch_btn.setEnabled(off and self.running)
         self.remove_entry_btn.setEnabled(off and self.selected_entry() is not None)
         self.add_var_btn.setEnabled(editable)
         self.remove_var_btn.setEnabled(editable and self.vars.currentRow() >= 0)
@@ -357,7 +412,9 @@ class CheatsTab(ProTab):
 
     def game_state_changed(self, new_game: bool) -> None:
         if new_game:
-            self.writer = pc_compile.ProWriter(self.ctl.session, warn=self.msgs.say)
+            self.writer = pc_compile.ProWriter(
+                self.ctl.session, warn=self.msgs.say, journal=self.journal
+            )
         self._update_buttons()
 
     # -- running work ---------------------------------------------------------------------------
@@ -493,7 +550,16 @@ class CheatsTab(ProTab):
             return
         self.new_cheat(name.strip(), "cave", hook)
 
-    def new_cheat(self, name: str, kind: str, offset: int) -> None:
+    def new_cheat(
+        self,
+        name: str,
+        kind: str,
+        offset: int,
+        *,
+        length: int | None = None,
+        on: bytes | None = None,
+        off: bytes | None = None,
+    ) -> None:
         """A new Pro cheat with one entry at module ``offset``; a cave is built at once
         (with the default source) so the cheat can be listed and saved."""
         pc = ProCheat(new_cheat_id(self._taken_ids()), name)
@@ -505,8 +571,10 @@ class CheatsTab(ProTab):
                 entry = pc_compile.new_cave_entry(session, offset)
                 pc.entries.append(entry)
                 build(pc, entry)
+            elif kind == "bytes" and on is not None:
+                pc.entries.append(pc_compile.new_bytes_entry(session, offset, on, off))
             else:
-                pc.entries.append(pc_compile.new_nop_entry(session, offset))
+                pc.entries.append(pc_compile.new_nop_entry(session, offset, length=length))
             return pc_compile.compile_cheat(pc)
 
         def done(cheat: Cheat) -> None:
@@ -533,6 +601,30 @@ class CheatsTab(ProTab):
         if name and name.strip():
             self.new_cheat(name.strip(), kind, offset)
 
+    def entry_here_nop(self, offset: int, length: int) -> None:
+        """From the Code view: add a multi-instruction NOP span entry."""
+        c = self.selected()
+        if c is not None and c.pro is not None and not c.enabled:
+            self.add_entry_at(c, "nop", offset, length=length)
+            return
+        name = self.ask_text(
+            hints.NEW_CHEAT_TITLE, hints.NEW_CHEAT_NAME, hints.NEW_CHEAT_NAME_DEFAULT
+        )
+        if name and name.strip():
+            self.new_cheat(name.strip(), "nop", offset, length=length)
+
+    def entry_here_bytes(self, offset: int, off: bytes, on: bytes) -> None:
+        """From the Code view / PatchDialog: add an inline bytes/NOP entry."""
+        c = self.selected()
+        if c is not None and c.pro is not None and not c.enabled:
+            self.add_bytes_entry_at(c, offset, off, on)
+            return
+        name = self.ask_text(
+            hints.NEW_CHEAT_TITLE, hints.NEW_CHEAT_NAME, hints.NEW_CHEAT_NAME_DEFAULT
+        )
+        if name and name.strip():
+            self.new_cheat(name.strip(), "bytes", offset, on=on, off=off)
+
     def do_adopt(self) -> None:
         """Edit in Pro: the guided cheat gets its Pro source (the same bytes)."""
         c = self.selected()
@@ -547,6 +639,21 @@ class CheatsTab(ProTab):
         self._changed()
 
     # -- entries ------------------------------------------------------------------------------
+    def _nop_safety(self, offset: int) -> patch.SafetyReport | None:
+        try:
+            import iced_x86 as ix
+
+            game = self.ctl.session.require_game()
+            addr = game.module_base + offset
+            read = patch.session_reader(self.ctl.session)
+            raw = read(addr, MAX_INSN)
+            insn = ix.Decoder(64, raw, ip=addr).decode()
+            if insn.code == ix.Code.INVALID or insn.len <= 0:
+                return None
+            return patch.assess_nop(raw[: insn.len], addr, read=read)
+        except Exception:
+            return None
+
     def do_add_entry(self, kind: str) -> None:
         c = self.selected()
         if c is None or c.pro is None:
@@ -559,11 +666,101 @@ class CheatsTab(ProTab):
         except Exception as exc:
             self.msgs.fail(exc, "pro_entry")
             return
-        if offset is not None:
-            self.add_entry_at(c, kind, offset)
+        if offset is None:
+            return
+        if kind == "nop":
+            report = self._nop_safety(offset)
+            if report is not None and not report.safe:
+                msg = hints.UNSAFE_NOP_BODY.format(
+                    detail=report.detail, question=hints.UNSAFE_NOP_ADD
+                )
+                if not self.confirm_unsafe(msg):
+                    return
+        self.add_entry_at(c, kind, offset)
 
-    def add_entry_at(self, c: Cheat, kind: str, offset: int) -> None:
-        """Add a NOP or cave entry at module ``offset`` (also from the Code view)."""
+    def do_add_patch(self) -> None:
+        c = self.selected()
+        if c is None or c.pro is None:
+            return
+        if c.enabled:
+            self.msgs.say(hints.TURN_OFF_FIRST)
+            return
+        try:
+            offset = self._ask_place(hints.PATCH_PROMPT)
+        except Exception as exc:
+            self.msgs.fail(exc, "pro_entry")
+            return
+        if offset is None:
+            return
+        try:
+            import iced_x86 as ix
+
+            game = self.ctl.session.require_game()
+            addr = game.module_base + offset
+            read = patch.session_reader(self.ctl.session)
+            raw = read(addr, MAX_INSN)
+            insn = ix.Decoder(64, raw, ip=addr).decode()
+            if insn.code == ix.Code.INVALID or insn.len <= 0:
+                raise ValueError("Couldn't decode an instruction there.")
+            off_bytes = raw[: insn.len]
+        except Exception as exc:
+            self.msgs.fail(exc, "pro_entry")
+            return
+        dlg = PatchDialog(
+            self.ctl,
+            self.assembler,
+            offset,
+            off_bytes,
+            read=read,
+            writer=self.writer,
+            confirm_unsafe=self.confirm_unsafe,
+            accept_label=hints.PATCH_SAVE_ENTRY,
+            parent=self,
+        )
+        if self.exec_dialog(dlg) and dlg.result_bytes is not None:
+            self.add_bytes_entry_at(c, offset, off_bytes, dlg.result_bytes)
+
+    def add_bytes_entry_at(self, c: Cheat, offset: int, off: bytes, on: bytes) -> None:
+        """Add a bytes/NOP entry at module ``offset`` with known bytes."""
+        self.add_entry_at(c, "bytes", offset, on=on, off=off)
+
+    def edit_patch_entry(self, entry: ProEntry) -> None:
+        """Edit an existing NOP or bytes entry via ``PatchDialog``."""
+        c = self.selected()
+        if c is None or c.pro is None:
+            return
+        if c.enabled:
+            self.msgs.say(hints.TURN_OFF_FIRST)
+            return
+        read = patch.session_reader(self.ctl.session) if self.running else None
+        dlg = PatchDialog(
+            self.ctl,
+            self.assembler,
+            entry.offset,
+            entry.off,
+            initial_on=entry.on,
+            read=read,
+            writer=self.writer,
+            confirm_unsafe=self.confirm_unsafe,
+            accept_label=hints.PATCH_SAVE_ENTRY,
+            parent=self,
+        )
+        if self.exec_dialog(dlg) and dlg.result_bytes is not None:
+            entry.on = dlg.result_bytes
+            entry.kind = "nop" if all(b == 0x90 for b in entry.on) else "bytes"
+            self._changed(c)
+
+    def add_entry_at(
+        self,
+        c: Cheat,
+        kind: str,
+        offset: int,
+        *,
+        length: int | None = None,
+        on: bytes | None = None,
+        off: bytes | None = None,
+    ) -> None:
+        """Add a NOP, bytes, or cave entry at module ``offset`` (also from the Code view)."""
         pc, session = c.pro, self.ctl.session
         if pc is None:
             return
@@ -575,8 +772,10 @@ class CheatsTab(ProTab):
                 entry = pc_compile.new_cave_entry(session, offset)
                 trial.entries.append(entry)
                 build(trial, entry)
+            elif kind == "bytes" and on is not None:
+                trial.entries.append(pc_compile.new_bytes_entry(session, offset, on, off))
             else:
-                trial.entries.append(pc_compile.new_nop_entry(session, offset))
+                trial.entries.append(pc_compile.new_nop_entry(session, offset, length=length))
             return trial
 
         def done(built: ProCheat) -> None:
@@ -683,7 +882,9 @@ class CheatsTab(ProTab):
         old = c.pro.variables[row]
         vtype: ValueType = box.currentData()
         try:
-            c.pro.variables[row] = Variable(old.name, vtype, vtype.clamp(old.value), old.comment)
+            c.pro.variables[row] = Variable(
+                old.name, vtype, vtype.clamp(old.value), old.comment, writable=old.writable
+            )
         except ValueError as exc:
             self.msgs.fail(exc, "pro_variable")
             self.fill()
@@ -699,15 +900,40 @@ class CheatsTab(ProTab):
         col = item.column()
         try:
             if col == VAR_NAME:
-                pc.variables[row] = Variable(item.text().strip(), old.vtype, old.value, old.comment)
+                pc.variables[row] = Variable(
+                    item.text().strip(),
+                    old.vtype,
+                    old.value,
+                    old.comment,
+                    writable=old.writable,
+                )
                 if pc.editable == old.name:
                     pc.editable = pc.variables[row].name
                 self.msgs.say(hints.VAR_NEEDS_BUILD.format(name=item.text().strip()))
             elif col == VAR_COMMENT:
-                pc.variables[row] = Variable(old.name, old.vtype, old.value, item.text())
+                pc.variables[row] = Variable(
+                    old.name,
+                    old.vtype,
+                    old.value,
+                    item.text(),
+                    writable=old.writable,
+                    slot=old.slot,
+                )
             elif col == VAR_IN_FILE:
                 checked = item.checkState() == Qt.CheckState.Checked
                 pc.editable = old.name if checked else None
+            elif col == VAR_WRITABLE:
+                checked = item.checkState() == Qt.CheckState.Checked
+                if checked == old.writable:
+                    return
+                pc.variables[row] = Variable(
+                    old.name,
+                    old.vtype,
+                    old.value,
+                    old.comment,
+                    writable=checked,
+                )
+                self.msgs.say(hints.VAR_NEEDS_BUILD.format(name=old.name))
             elif col == VAR_VALUE:
                 self._set_value(c, old, _number(item.text(), old.vtype))
                 return
@@ -718,15 +944,25 @@ class CheatsTab(ProTab):
         self._changed(c)
 
     def _set_value(self, c: Cheat, var: Variable, value: float | int) -> None:
-        """A new value: patched into the built cave (and the game, when on; AC-8.7), or
-        kept for the next build when the cave holds another layout."""
+        """A new value: patched into the built cave/slot (and the game, when on; AC-8.7),
+        or kept for the next build when the cave holds another layout."""
         pc = c.pro
         assert pc is not None
-        built = pc_compile.home(pc) is not None and pc_compile.layout_current(pc)
-        built = built and bool(pc_compile.home(pc).cave_bytes)  # type: ignore[union-attr]
+        home_entry = pc_compile.home(pc)
+        built = pc_compile.layout_current(pc) and (
+            (var.writable and var.slot is not None)
+            or (home_entry is not None and bool(home_entry.cave_bytes))
+        )
         if not built:
             k = pc.variables.index(var)
-            pc.variables[k] = Variable(var.name, var.vtype, value, var.comment)
+            pc.variables[k] = Variable(
+                var.name,
+                var.vtype,
+                value,
+                var.comment,
+                writable=var.writable,
+                slot=var.slot,
+            )
             self.msgs.say(hints.VAR_NEEDS_BUILD.format(name=var.name))
             self._changed(c)
             return
@@ -777,3 +1013,15 @@ class CheatsTab(ProTab):
 
     def do_export(self) -> None:
         self.exec_dialog(ExportDialog(self.ctl, self.msgs, self, watch=self.watch))
+
+    def apply_condition(self, base_reg: str, offset: int, value: int) -> bool:
+        """Insert a player-only condition into the open editable Cave editor, or copy it."""
+        if self.editor.entry is not None and not self.editor.source.isReadOnly():
+            self.editor_stack.setCurrentWidget(self.editor)
+            self.editor.insert_condition(base_reg, offset, value)
+            self.msgs.say(hints.COMPARE_INSERTED)
+            return True
+        snippet = pc_compare.condition_snippet(base_reg, offset, value)
+        copying.copy_text(snippet)
+        self.msgs.say(hints.COMPARE_NO_CAVE)
+        return False

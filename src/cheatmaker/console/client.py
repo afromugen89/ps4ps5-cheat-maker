@@ -110,6 +110,18 @@ class WatchHit:
 DebugState = Literal["detached", "running", "stopped", "lost"]
 DEBUG_SLOTS = 4
 """x86 has four hardware watch slots (DR0-DR3)."""
+MAX_BREAKPOINTS = 30
+"""PS5Debug-NG supports 30 software breakpoint slots (0-29); 28 and 29 are kept for step/run-to."""
+TEMP_BP_SLOTS = (28, 29)
+
+
+@dataclass(frozen=True)
+class ThreadInfo:
+    """One thread reported by the console debugger."""
+
+    lwpid: int
+    priority: int = 0
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -135,8 +147,8 @@ class StopEvent:
 
 class Debugger(Protocol):
     """A debugger session on one game (architecture-pro ``DebugSession``): attach,
-    up to ``DEBUG_SLOTS`` watches, stops, resume, detach. ``detach`` clears every slot
-    first and is safe to call more than once."""
+    up to ``DEBUG_SLOTS`` watches, software breakpoints, stops, resume, detach.
+    ``detach`` clears active breakpoints and watch slots first and is safe to repeat."""
 
     state: DebugState
 
@@ -146,7 +158,7 @@ class Debugger(Protocol):
 
     def clear_watch(self, slot: int) -> None: ...
 
-    def next_stop(self, timeout: float) -> StopEvent | None:
+    def next_stop(self, timeout: float, *, allow_stop: bool = False) -> StopEvent | None:
         """The next stop, or None when none came within ``timeout`` seconds. Raises
         DebuggerLost when the session dropped or the game closed."""
         ...

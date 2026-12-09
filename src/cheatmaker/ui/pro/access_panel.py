@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -30,11 +31,13 @@ from PySide6.QtWidgets import (
 
 from cheatmaker.console.client import StopEvent, open_debugger
 from cheatmaker.core.pro import access_sampler as sm
+from cheatmaker.core.pro import filters as pf
 from cheatmaker.core.pro import sites
 from cheatmaker.core.pro import watch_session as ws
 from cheatmaker.core.pro.addresses import parse_place, place_text
 from cheatmaker.core.pro.compile import ProWriter
 from cheatmaker.core.values import ValueType
+from cheatmaker.ui import copying
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.pro import hints
 from cheatmaker.ui.pro.cave_editor import mono
@@ -54,8 +57,13 @@ class AccessPanel(QWidget):
         self.sleep: Callable[[float], None] = time.sleep  # tests: no waiting
         self.clock: Callable[[], float] = time.monotonic  # the fallback watch's clock
         self.add_address: Callable[[int, ValueType], None] = lambda a, t: None  # window
+        self.compare_objects: Callable[[int, list[int], sm.Operand | None], None] = (
+            lambda player, objs, op: None
+        )
         self.ask_watch: Callable[[str], bool] = self._ask_watch
         self.rows: list[sm.AccessRow] = []
+        self.operand: sm.Operand | None = None
+        self._watch_filter: pf.WatchFilter | None = None
         self.running = False  # the game runs (set by the Watch tab)
         self._cancel: threading.Event | None = None
         self._guard = JobGuard(ctl, "sample")  # a disconnect takes the hook out (B1)
@@ -64,6 +72,9 @@ class AccessPanel(QWidget):
         self.hint.setWordWrap(True)
         self.place = QLineEdit()
         self.place.setPlaceholderText("eboot.bin+0x1234")
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(hints.SAMPLER_FILTER_PLACEHOLDER)
+        self.filter_edit.setToolTip(hints.FILTER_TIP)
         self.run_btn = QPushButton("Run")
         self.stop_btn = QPushButton("Stop")
         self.state = QLabel("")
@@ -74,25 +85,37 @@ class AccessPanel(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFont(mono())
         self.add_btn = QPushButton(hints.ACCESS_ADD)
+        self.compare_btn = QPushButton(hints.COMPARE_BUTTON)
 
         row = QHBoxLayout()
         row.addWidget(self.place, 1)
         row.addWidget(self.run_btn)
         row.addWidget(self.stop_btn)
+        filt_row = QHBoxLayout()
+        filt_row.addWidget(QLabel("Filter:"))
+        filt_row.addWidget(self.filter_edit, 1)
+        btns = QHBoxLayout()
+        btns.addWidget(self.add_btn)
+        btns.addWidget(self.compare_btn)
+        btns.addStretch(1)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.hint)
         lay.addLayout(row)
+        lay.addLayout(filt_row)
         lay.addWidget(self.state)
         lay.addWidget(self.table, 1)
-        lay.addWidget(self.add_btn)
+        lay.addLayout(btns)
 
         self._update.connect(self._show_update)
         self.run_btn.clicked.connect(self.do_run)
         self.place.returnPressed.connect(self.do_run)
         self.stop_btn.clicked.connect(self.stop)
         self.add_btn.clicked.connect(self._add_picked)
+        self.compare_btn.clicked.connect(self._compare_objects)
         self.table.itemSelectionChanged.connect(self.update_buttons)
+        copying.install_copy_shortcut(self.table, self.copy_selected)
+        copying.bind_context_menu(self.table, self._build_menu)
         self.update_buttons()
 
     @property
@@ -121,6 +144,12 @@ class AccessPanel(QWidget):
             return
         session = self.ctl.session
         game = session.game
+        try:
+            wf = pf.parse_filter(self.filter_edit.text(), game)
+        except Exception as exc:
+            self.msgs.fail(exc, "pro_sample")
+            return
+        self._watch_filter = wf
         self.place.setText(place_text(addr, game))
         cheats = self.ctl.cheat_file.cheats if self.ctl.cheat_file else []
         reserved = [
@@ -142,6 +171,7 @@ class AccessPanel(QWidget):
                 reserved=reserved,
                 enabled=enabled,
                 on_update=lambda rows, polls: self._update.emit((rows, polls)),
+                filt=wf,
             )
 
         self.tasks.run(
@@ -151,6 +181,7 @@ class AccessPanel(QWidget):
     def _start(self) -> threading.Event:
         self._cancel = threading.Event()
         self.rows = []
+        self.operand = None
         self._fill()
         self.state.setText(hints.ACCESS_RUNNING.format(n=0))
         self.update_buttons()
@@ -171,6 +202,7 @@ class AccessPanel(QWidget):
     def _sampled(self, result: sm.SampleResult) -> None:
         self._cancel = None
         self._guard.finish()
+        self.operand = result.operand
         self.rows = result.rows
         self._fill()
         n = len(result.rows)
@@ -211,16 +243,19 @@ class AccessPanel(QWidget):
         except Exception as exc:
             self.msgs.fail(exc, "pro_sample")
             return
+        wf = self._watch_filter
+        read = lambda a, n: client.read(game.pid, a, n)  # noqa: E731
         hits: list = []
         cancel = self._start()
+        self.operand = operand
         watch = ws.WatchSession(
             dbg,
-            lambda a, n: client.read(game.pid, a, n),
+            read,
             [ws.WatchTarget(addr, 1, "execute")],
             seconds=self.seconds,
             max_hits=settings.pro_watch_hits,
             clock=self.clock,
-            on_hit=lambda stop: self._watched_hit(stop, hits, operand),
+            on_hit=lambda stop: self._watched_hit(stop, hits, operand, wf, read),
         )
 
         def work() -> ws.WatchResult:
@@ -230,7 +265,7 @@ class AccessPanel(QWidget):
         def done(result: ws.WatchResult) -> None:
             self._cancel = None
             self._guard.finish()
-            self.rows = sm.accesses_from_hits([s.hit for s in hits], operand)
+            self.rows = sm.accesses_from_hits([s.hit for s in hits], operand, filt=wf, read=read)
             self._fill()
             text = hints.ACCESS_WATCHED.format(n=len(self.rows), hits=result.hits)
             if result.message:  # lost, failed or repeating: say why, rows still shown
@@ -242,9 +277,16 @@ class AccessPanel(QWidget):
 
         self.tasks.run(self._guard.start(cancel, work), done, lambda exc: self._failed(exc, addr))
 
-    def _watched_hit(self, stop: StopEvent, hits: list, operand: sm.Operand) -> None:
+    def _watched_hit(
+        self,
+        stop: StopEvent,
+        hits: list,
+        operand: sm.Operand,
+        filt: pf.WatchFilter | None = None,
+        read=None,
+    ) -> None:
         hits.append(stop)
-        rows = sm.accesses_from_hits([s.hit for s in hits], operand)
+        rows = sm.accesses_from_hits([s.hit for s in hits], operand, filt=filt, read=read)
         self._update.emit((rows, len(hits)))
 
     # -- results -------------------------------------------------------------------------------
@@ -260,17 +302,76 @@ class AccessPanel(QWidget):
                 self.table.setItem(k, col, QTableWidgetItem(text))
         self.update_buttons()
 
-    def _add_picked(self) -> None:
+    def selected_rows(self) -> list[sm.AccessRow]:
         picked = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
-        for k in picked:
-            if k < len(self.rows):
-                self.add_address(self.rows[k].address, ValueType.INT32)
+        return [self.rows[k] for k in picked if k < len(self.rows)]
+
+    def distinct_objects(self) -> list[int]:
+        return [o for o in dict.fromkeys(r.object for r in self.rows) if o]
+
+    def _add_picked(self) -> None:
+        picked = self.selected_rows()
+        for row in picked:
+            self.add_address(row.address, ValueType.INT32)
         if picked:
             self.msgs.say(hints.ADDED.format(n=len(picked)))
+
+    def _compare_objects(self) -> None:
+        objs = self.distinct_objects()
+        if len(objs) < 2:
+            return
+        picked = self.selected_rows()
+        player = picked[0].object if picked and picked[0].object else objs[0]
+        self.compare_objects(player, objs, self.operand)
+
+    def copy_selected(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        game = self.ctl.session.game
+        text = "\n".join(f"{place_text(r.address, game)}\t{r.object:#x}\t{r.count}" for r in rows)
+        if copying.copy_text(text):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def copy_addresses(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        game = self.ctl.session.game
+        if copying.copy_text("\n".join(place_text(r.address, game) for r in rows)):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def copy_objects(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        if copying.copy_text("\n".join(f"{r.object:#x}" for r in rows)):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def _build_menu(self, menu: QMenu) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            return
+        one = len(rows) == 1
+        menu.addAction(hints.COPY_ROWS, self.copy_selected)
+        menu.addAction(hints.COPY_ADDRESS if one else hints.COPY_ADDRESSES, self.copy_addresses)
+        menu.addAction("Copy base register(s)", self.copy_objects)
+        menu.addSeparator()
+        menu.addAction(hints.ACCESS_ADD, self._add_picked)
+        cmp_act = menu.addAction(hints.COMPARE_BUTTON, self._compare_objects)
+        cmp_act.setEnabled(not self.sampling and self.running and len(self.distinct_objects()) >= 2)
 
     def update_buttons(self) -> None:
         idle = not self.sampling
         self.run_btn.setEnabled(idle and self.running)
         self.place.setEnabled(idle)
+        self.filter_edit.setEnabled(idle)
         self.stop_btn.setEnabled(not idle)
         self.add_btn.setEnabled(bool(self.table.selectionModel().selectedRows()))
+        self.compare_btn.setEnabled(idle and self.running and len(self.distinct_objects()) >= 2)

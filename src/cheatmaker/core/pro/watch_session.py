@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import iced_x86 as ix
 
@@ -41,6 +42,9 @@ from cheatmaker.errors import (
     DebuggerLost,
     ReadFailed,
 )
+
+if TYPE_CHECKING:
+    from cheatmaker.core.pro.filters import WatchFilter
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +126,7 @@ class WatchResult:
     ended: str  # STOPPED, TIME, HITS, LOST, FAILED or REPEATS
     seconds: float
     message: str = ""  # why it was LOST, FAILED or REPEATS
+    filtered_out: int = 0
 
 
 @dataclass(frozen=True)
@@ -212,6 +217,7 @@ class WatchSession:
         clock: Callable[[], float] = time.monotonic,
         on_update: Callable[[list[InstructionRow], int, float], None] | None = None,
         on_hit: Callable[[StopEvent], None] | None = None,
+        filt: WatchFilter | None = None,
     ) -> None:
         """``on_update``: live rows (throttled), and once at the end. ``on_hit``: every
         stop (the access sampler's fallback counts addresses from the registers)."""
@@ -223,11 +229,14 @@ class WatchSession:
         self.clock = clock
         self.on_update = on_update
         self.on_hit = on_hit
+        self.filt = filt
+        self._read = read
         self._lookup = _Lookup(read)
         self._rows: dict[tuple[int, int | None], InstructionRow] = {}
         self._same: tuple[int, int, tuple] | None = None  # (lwpid, rip, regs) of the last
         self._same_count = 0
         self.hits = 0
+        self.filtered_out = 0
 
     def rows(self) -> list[InstructionRow]:
         """Copies, most hits first (safe to hand to another thread)."""
@@ -261,16 +270,17 @@ class WatchSession:
             self.dbg.detach()  # clears every slot first (AC-3.2)
         took = self.clock() - started
         log.info(
-            "action=pro_watch_end ended=%s hits=%d rows=%d seconds=%.1f",
+            "action=pro_watch_end ended=%s hits=%d filtered=%d rows=%d seconds=%.1f",
             ended,
             self.hits,
+            self.filtered_out,
             len(self._rows),
             took,
         )
         rows = self.rows()
         if self.on_update is not None:
             self.on_update(rows, self.hits, took)
-        return WatchResult(rows, self.hits, ended, took, message)
+        return WatchResult(rows, self.hits, ended, took, message, filtered_out=self.filtered_out)
 
     def _loop(self, cancel: threading.Event, started: float) -> str:
         deadline = started + self.seconds
@@ -286,9 +296,12 @@ class WatchSession:
             stop = self.dbg.next_stop(min(POLL_S, left))
             if stop is not None:
                 self.dbg.resume()  # the game runs on before anything is decoded
-                self._add(stop)
-                if self.on_hit is not None:
-                    self.on_hit(stop)
+                if self.filt is not None and not self.filt.matches(stop, self._read):
+                    self.filtered_out += 1
+                else:
+                    self._add(stop)
+                    if self.on_hit is not None:
+                        self.on_hit(stop)
                 if self._repeating(stop):
                     return REPEATS
             now = self.clock()

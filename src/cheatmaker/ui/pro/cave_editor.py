@@ -1,4 +1,5 @@
-"""The cave editor (spec PR-8): source, bytes side by side, first error, cave budget.
+"""The cave editor (spec PR-8): source, bytes side by side, first error, cave budget, and
+PR-10 R2 templates/snippets.
 
 Typing changes a draft, never the cheat: the draft becomes the entry's source only when
 Build succeeds (so nothing, e.g. a variable edit, ever uses unbuilt text). Typing
@@ -12,21 +13,33 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QRegularExpression, QTimer
-from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtCore import QRegularExpression, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QShortcut,
+    QSyntaxHighlighter,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from cheatmaker.core.pro import compare as pc_compare
 from cheatmaker.core.pro import compile as pc_compile
-from cheatmaker.core.pro import sites
+from cheatmaker.core.pro import sites, templates
 from cheatmaker.core.pro.asm import AsmResult, Assembler
 from cheatmaker.core.pro.model import ProCheat, ProEntry
+from cheatmaker.core.values import ValueType
+from cheatmaker.ui import copying
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.pro import hints
 from cheatmaker.ui.pro.tab import ProMessages
@@ -98,6 +111,20 @@ class CaveEditor(QWidget):
         self._busy = False  # a build of this cheat runs: nothing is typed meanwhile
 
         self.title = QLabel("")
+        self.template_btn = QPushButton(hints.CAVE_TEMPLATES_BTN)
+        self.template_menu = QMenu(self)
+        added_sep = False
+        for tpl in templates.TEMPLATES:
+            if not tpl.full_cave and not added_sep:
+                self.template_menu.addSeparator()
+                added_sep = True
+            act = self.template_menu.addAction(tpl.name)
+            act.setToolTip(tpl.description)
+            act.triggered.connect(lambda _c=False, tid=tpl.id: self.insert_template(tid))
+        self.template_btn.setMenu(self.template_menu)
+        self.copy_source_btn = QPushButton(hints.COPY_SOURCE)
+        self.copy_bytes_btn = QPushButton(hints.COPY_BYTES)
+
         self.source = QPlainTextEdit()
         self.source.setFont(mono())
         self.source.setTabStopDistance(32)
@@ -111,8 +138,15 @@ class CaveEditor(QWidget):
         self.error.setStyleSheet("color: #b00000;")
         self.budget = QLabel("")
         self.build_btn = QPushButton("Build")
-        self.build_btn.setToolTip("Assemble, place the cave and keep the new bytes.")
+        self.build_btn.setToolTip(
+            "Assemble, place the cave and keep the new bytes (Ctrl+S / Ctrl+B)."
+        )
 
+        header = QHBoxLayout()
+        header.addWidget(self.title, 1)
+        header.addWidget(self.template_btn)
+        header.addWidget(self.copy_source_btn)
+        header.addWidget(self.copy_bytes_btn)
         side = QHBoxLayout()
         side.addWidget(self.source, 3)
         side.addWidget(self.bytes_view, 1)
@@ -121,7 +155,7 @@ class CaveEditor(QWidget):
         bottom.addWidget(self.build_btn)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.title)
+        lay.addLayout(header)
         lay.addLayout(side, 1)
         lay.addWidget(self.error)
         lay.addLayout(bottom)
@@ -132,6 +166,16 @@ class CaveEditor(QWidget):
         self.timer.timeout.connect(self.assemble_now)
         self.source.textChanged.connect(self._typed)
         self.build_btn.clicked.connect(self._build_clicked)
+        self.copy_source_btn.clicked.connect(self.copy_source)
+        self.copy_bytes_btn.clicked.connect(self.copy_bytes)
+
+        self.save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
+        self.save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.save_shortcut.activated.connect(self._build_shortcut)
+        self.build_shortcut = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.build_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.build_shortcut.activated.connect(self._build_shortcut)
+
         self.set_entry(None, None)
 
     # -- entry ---------------------------------------------------------------------
@@ -141,10 +185,10 @@ class CaveEditor(QWidget):
         cave = entry if entry is not None and entry.kind == "cave" else None
         if cave is not None and cave is self.entry and pc is self.pc:
             self._read_only = read_only
-            self._lock()
-            self._set_title()
             if cave.cave_bytes != self._shown:  # built again, or a variable patched in
                 self._bytes_changed(cave)
+            self._lock()
+            self._set_title()
             return
         self.pc, self.entry = pc, cave
         self._read_only = read_only
@@ -175,6 +219,7 @@ class CaveEditor(QWidget):
             self.timer.start()
             return
         self.bytes_view.setPlainText(hex_lines(cave.cave_bytes))
+        self.copy_bytes_btn.setEnabled(bool(self.bytes_view.toPlainText().strip()))
         self.size = len(cave.cave_bytes)
         self._show_budget()
 
@@ -196,6 +241,9 @@ class CaveEditor(QWidget):
         locked = self.entry is None or self._read_only or self._busy
         self.source.setReadOnly(locked)
         self.build_btn.setEnabled(not locked and self.assembler is not None)
+        self.template_btn.setEnabled(not locked)
+        self.copy_source_btn.setEnabled(self.entry is not None)
+        self.copy_bytes_btn.setEnabled(bool(self.bytes_view.toPlainText().strip()))
 
     def draft_of(self, entry: ProEntry) -> str:
         """The text being edited for ``entry``: an unbuilt draft, else its source."""
@@ -224,6 +272,78 @@ class CaveEditor(QWidget):
         if self.entry is not None:
             self.on_build(self.entry, self.draft_of(self.entry))
 
+    def _build_shortcut(self) -> None:
+        if self.build_btn.isEnabled():
+            self._build_clicked()
+
+    # -- templates, snippets, and clipboard -------------------------------------------------
+    def insert_template(self, template_id: str) -> None:
+        """Render ``template_id`` for the open cave entry and insert it into the editor."""
+        if self.entry is None or self.source.isReadOnly():
+            return
+        pc = self.pc
+        var_name = pc.variables[0].name if (pc is not None and pc.variables) else None
+        float_var = (
+            next((v.name for v in pc.variables if v.vtype == ValueType.FLOAT), None)
+            if pc is not None
+            else None
+        )
+        tpl = templates.template_by_id(template_id)
+        code = templates.render_template(
+            template_id,
+            self.entry.off,
+            self.entry.offset,
+            var_name=var_name,
+            float_var_name=float_var,
+        )
+        self.insert_snippet(code, replace_default=tpl.full_cave)
+        self.msgs.say(hints.CAVE_TEMPLATE_INSERTED.format(name=tpl.name))
+
+    def insert_snippet(self, text: str, *, replace_default: bool = True) -> None:
+        """Insert ``text`` at cursor (or replace untouched default source) in one undo step."""
+        if self.entry is None or self.source.isReadOnly():
+            return
+        cursor = self.source.textCursor()
+        cursor.beginEditBlock()
+        try:
+            current = self.source.toPlainText().strip()
+            if replace_default and current in ("", pc_compile.DEFAULT_SOURCE.strip()):
+                cursor.select(QTextCursor.SelectionType.Document)
+            elif not cursor.atBlockStart():
+                cursor.insertText("\n")
+            cursor.insertText(text)
+        finally:
+            cursor.endEditBlock()
+        self.source.setTextCursor(cursor)
+        self.source.setFocus()
+
+    def insert_condition(self, base_reg: str, offset: int, value: int) -> None:
+        """Wrap or populate the cave source with a player-only check."""
+        if self.entry is None or self.source.isReadOnly():
+            return
+        wrapped = pc_compare.wrap_with_condition(self.source.toPlainText(), base_reg, offset, value)
+        cursor = self.source.textCursor()
+        cursor.beginEditBlock()
+        try:
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(wrapped)
+        finally:
+            cursor.endEditBlock()
+        self.source.setTextCursor(cursor)
+        self.source.setFocus()
+
+    def copy_source(self) -> None:
+        if copying.copy_text(self.source.toPlainText()):
+            self.msgs.say(hints.COPIED)
+        else:
+            self.msgs.say(hints.COPIED_NOTHING)
+
+    def copy_bytes(self) -> None:
+        if copying.copy_text(self.bytes_view.toPlainText()):
+            self.msgs.say(hints.COPIED)
+        else:
+            self.msgs.say(hints.COPIED_NOTHING)
+
     # -- assemble on the worker (AC-8.1) ---------------------------------------------------
     def assemble_now(self) -> None:
         pc, entry, asm = self.pc, self.entry, self.assembler
@@ -233,11 +353,13 @@ class CaveEditor(QWidget):
         text = self.draft_of(entry)
         org = entry.cave if entry.cave is not None else entry.offset + pc_compile.FAR
         try:  # what the draft is assembled with, worked out here (UI thread)
-            ctx = pc_compile.context(pc, entry, org, pc_compile.module_size(self.ctl.session))
+            ctx = pc_compile.context(
+                pc, entry, org, pc_compile.module_size(self.ctl.session), preview=True
+            )
         except Exception as exc:
             self.msgs.fail(exc, "pro_assemble")
             return
-        variables = tuple(pc.variables) if entry is pc_compile.home(pc) else ()
+        variables = tuple(pc_compile.const_variables(pc)) if entry is pc_compile.home(pc) else ()
 
         def work() -> AsmResult:
             return asm.assemble(text, ctx, variables)
@@ -253,6 +375,7 @@ class CaveEditor(QWidget):
             return
         self.size = len(result.code)
         self.bytes_view.setPlainText(hex_lines(result.code))
+        self.copy_bytes_btn.setEnabled(bool(result.code))
         self.error.setText("")
         self._show_budget()
 

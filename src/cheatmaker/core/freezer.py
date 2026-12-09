@@ -44,6 +44,28 @@ class Freezer:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._hold_count = 0
+
+    @property
+    def held(self) -> bool:
+        """True while paused by the interactive debugger (AC-11.2)."""
+        with self._lock:
+            return self._hold_count > 0
+
+    def pause_all(self) -> None:
+        """Pause freeze ticks while a target thread is stopped."""
+        with self._lock:
+            self._hold_count += 1
+            if self._hold_count == 1:
+                log.info("action=freeze_hold state=paused")
+
+    def resume_all(self) -> None:
+        """Release a hold from ``pause_all``."""
+        with self._lock:
+            if self._hold_count > 0:
+                self._hold_count -= 1
+                if self._hold_count == 0:
+                    log.info("action=freeze_hold state=resumed")
 
     @property
     def keys(self) -> set[str]:
@@ -103,6 +125,8 @@ class Freezer:
     def tick(self) -> None:
         """One round of writes. Public so tests can drive it without timing."""
         with self._lock:
+            if self._hold_count > 0:
+                return
             entries = list(self._entries.items())
         client = self.session.client
         if client is None or not entries:

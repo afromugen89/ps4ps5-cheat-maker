@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from cheatmaker.core.cheats import MAIN_MODULE, Cheat, Location
 from cheatmaker.core.freezer import Freezer
@@ -17,6 +19,7 @@ from cheatmaker.errors import ConsoleBusy, ReadFailed
 
 log = logging.getLogger(__name__)
 _ROW_IDS = itertools.count(1)
+LIST_FORMAT_VERSION = 1
 
 _PLACE = re.compile(
     r"^\s*(?:(?P<module>[\w.\-]+)?\s*\+\s*)?(?P<num>(?:0x)?[0-9a-f]+)h?\s*$", re.IGNORECASE
@@ -128,16 +131,98 @@ def row_badge(session: Session, row: AddressRow) -> Badge:
     return badge(as_cheat(session, row))
 
 
+# -- JSON save / load --------------------------------------------------------------------
+def default_list_path(title_id: str, version: str) -> Path:
+    """Default per-game address list JSON path under ``app_data_dir()/address_lists``."""
+    from cheatmaker.paths import app_data_dir
+
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", version)
+    return app_data_dir() / "address_lists" / f"{title_id.upper()}_{safe_ver}.json"
+
+
+def rows_to_dict(rows: Sequence[AddressRow], game: GameInfo | None = None) -> dict:
+    """Serialize address-list rows to a JSON-compatible dictionary."""
+    return {
+        "format_version": LIST_FORMAT_VERSION,
+        "title_id": game.title_id if game is not None else "",
+        "version": game.version if game is not None else "",
+        "rows": [
+            {
+                "place": place_text(r.address, game),
+                "type": r.vtype.name.lower(),
+                "description": r.description,
+                "group": r.group,
+                "comment": r.comment,
+            }
+            for r in rows
+        ],
+    }
+
+
+def rows_from_dict(data: object, game: GameInfo) -> list[AddressRow]:
+    """Deserialize address-list rows resolved against ``game`` (always unfrozen)."""
+    if not isinstance(data, dict):
+        raise ValueError("Address list file must contain a JSON object.")
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list):
+        raise ValueError("Address list file is missing its rows list.")
+    out: list[AddressRow] = []
+    for idx, entry in enumerate(raw_rows, 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Row {idx} isn't a valid entry.")
+        place = entry.get("place")
+        vtype_name = entry.get("type")
+        if not isinstance(place, str) or not isinstance(vtype_name, str):
+            raise ValueError(f"Row {idx} is missing a place or value type.")
+        addr = parse_place(place, game)
+        try:
+            vtype = ValueType[vtype_name.strip().upper()]
+        except KeyError:
+            raise ValueError(f"Row {idx} uses unknown value type {vtype_name!r}.") from None
+        out.append(
+            AddressRow(
+                address=addr,
+                vtype=vtype,
+                description=str(entry.get("description") or ""),
+                group=str(entry.get("group") or ""),
+                comment=str(entry.get("comment") or ""),
+            )
+        )
+    return out
+
+
+def save_list(path: Path | str, rows: Sequence[AddressRow], game: GameInfo | None = None) -> Path:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(rows_to_dict(rows, game), indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def load_list(path: Path | str, game: GameInfo) -> list[AddressRow]:
+    src = Path(path)
+    try:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Couldn't read {src.name}: {exc.msg}.") from None
+    return rows_from_dict(raw, game)
+
+
 __all__ = [
     "BAD_PLACE",
+    "LIST_FORMAT_VERSION",
     "AddressRow",
     "as_cheat",
+    "default_list_path",
     "freeze",
     "freeze_key",
+    "load_list",
     "parse_place",
     "place_text",
     "read_values",
     "row_badge",
+    "rows_from_dict",
+    "rows_to_dict",
+    "save_list",
     "set_value",
     "unfreeze",
 ]

@@ -37,7 +37,22 @@ def entry_ranges(entry: ProEntry) -> list[Range]:
 
 
 def pro_ranges(pc: ProCheat) -> list[Range]:
-    return [r for e in pc.entries for r in entry_ranges(e)]
+    ranges = [r for e in pc.entries for r in entry_ranges(e)]
+    for v in pc.variables:
+        if v.writable and v.slot is not None:
+            ranges.append((v.slot, v.slot + v.vtype.size))
+    return ranges
+
+
+def slot_rooms(cheats: Iterable[ProCheat], skip: str | None = None) -> list[Range]:
+    """Placed writable variable ranges of ``cheats`` (excluding ``skip``)."""
+    return [
+        (v.slot, v.slot + v.vtype.size)
+        for pc in cheats
+        if pc.id != skip
+        for v in pc.variables
+        if v.writable and v.slot is not None
+    ]
 
 
 def cheat_ranges(cheat: Cheat, module_base: int) -> list[Range]:
@@ -162,4 +177,5 @@ __all__ = [
     "pro_ranges",
     "refuse_overlap",
     "room_at",
+    "slot_rooms",
 ]

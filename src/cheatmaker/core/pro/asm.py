@@ -146,6 +146,11 @@ _NUM = r"(?:0x[0-9a-f]+|[0-9][0-9a-f]*h|\d+)"
 _PLAIN_ADDRESS = re.compile(
     rf"(?P<seg>\b[cdefgs]s\s*:\s*)?(?<![\w.$])\[\s*(?:rel\s+)?(?P<num>{_NUM})\s*\]", re.I
 )
+_SYM_ADDRESS = re.compile(
+    r"(?P<seg>\b[cdefgs]s\s*:\s*)?(?<![\w.$])\[\s*(?:rel\s+)?"
+    rf"(?P<sym>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<off>[+-]\s*{_NUM})?\s*\]",
+    re.I,
+)
 _BRANCH_NUMBER = re.compile(
     rf"^\s*(?:[A-Za-z_.][\w.]*:)?\s*(?:j[a-z]+|call|loop[a-z]*)\s+"
     rf"(?:(?:short|near|strict)\s+)*({_NUM})\s*$",
@@ -200,7 +205,7 @@ def _code_text(line: str) -> str:
     return "".join(t if is_code else t[0] + " " * (len(t) - 1) for is_code, t in parts)
 
 
-def _shim_code(code: str, org: int) -> str:
+def _shim_code(code: str, org: int, symbols: frozenset[str] = frozenset()) -> str:
     code = _PTR.sub(lambda m: _WIDE.get(m.group(1).lower(), m.group(1)), code)
     code = _ORIGIN_RETURN.sub("return", code)
 
@@ -210,17 +215,35 @@ def _shim_code(code: str, org: int) -> str:
         # NASM can't make a bare number RIP-relative; an offset from the section start can.
         return f"[rel $$+({_number(m.group('num')):#x}-{org:#x})]"
 
-    return _PLAIN_ADDRESS.sub(rel, code)
+    code = _PLAIN_ADDRESS.sub(rel, code)
+    if symbols:
+
+        def rel_sym(m: re.Match[str]) -> str:
+            if m.group("seg") or m.group("sym") not in symbols:
+                return m.group(0)
+            off = (m.group("off") or "").replace(" ", "")
+            return f"[rel $$+({m.group('sym')}{off}-{org:#x})]"
+
+        code = _SYM_ADDRESS.sub(rel_sym, code)
+    return code
 
 
-def shim_line(line: str, org: int) -> str:
+def shim_line(line: str, org: int, symbols: Iterable[str] = ()) -> str:
     """One source line in NASM's dialect (strings and comments are left as they are)."""
+    sym_set = frozenset(symbols)
     parts, comment = split_line(line)
-    return "".join(_shim_code(t, org) if is_code else t for is_code, t in parts) + comment
+    return "".join(_shim_code(t, org, sym_set) if is_code else t for is_code, t in parts) + comment
 
 
-def shim(source: str, org: int) -> str:
-    return "\n".join(shim_line(line, org) for line in source.split("\n"))
+def shim(source: str, org: int, symbols: Iterable[str] = ()) -> str:
+    sym_set = frozenset(symbols)
+    lines = []
+    for line in source.split("\n"):
+        parts, comment = split_line(line)
+        lines.append(
+            "".join(_shim_code(t, org, sym_set) if is_code else t for is_code, t in parts) + comment
+        )
+    return "\n".join(lines)
 
 
 def check_numbers(source: str, module_size: int | None) -> tuple[int, str] | None:
@@ -306,7 +329,7 @@ def wrap(source: str, ctx: CaveContext, variables: Sequence[Variable] = ()) -> s
         head.append("%macro original 0")
         head += [shim_line(t, ctx.org) for t in original_text(ctx.original, ctx.hook)]
         head.append("%endmacro")
-    body = [f"%line 0+1 {USER_FILE}", shim(source, ctx.org)]
+    body = [f"%line 0+1 {USER_FILE}", shim(source, ctx.org, names)]
     tail = [f"%line 0+1 {_VARS_FILE}", *_variable_lines(variables)]
     return "\n".join([*head, *body, *tail]) + "\n"
 
@@ -552,7 +575,7 @@ class FakeAssembler:
         names = dict(ctx.symbols)
         if ctx.hook is not None:
             names.update(hook=ctx.hook, **{"return": ctx.hook + len(ctx.original)})
-        lines = list(enumerate(shim(source, ctx.org).split("\n"), 1))
+        lines = list(enumerate(shim(source, ctx.org, names).split("\n"), 1))
         try:
             labels = self._layout(lines, ctx, variables)  # pass 1: sizes and labels
             code = self._emit(lines, ctx, {**names, **labels}, variables)

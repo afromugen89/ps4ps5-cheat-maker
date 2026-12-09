@@ -332,42 +332,58 @@ CheatFile.cheats (guided + compiled Pro) --badge filter--> CheatRunner cheats
 ```
 src/cheatmaker/
   console/
-    client.py          + Debugger Protocol, StopEvent, open_debugger(); ScanHit.previous/first
+    client.py          + Debugger Protocol, ThreadInfo, MAX_BREAKPOINTS (30), TEMP_BP_SLOTS (28, 29),
+                         StopEvent, open_debugger(); ScanHit.previous/first
     ps5debug_ng.py     + unsigned/greater/less codes, scan_results offset, 3-value records,
+                         R3 debugger opcodes, FXSAVE_XMM_OFFSET / pack_struct_reg / parse_xmm,
                          open_debugger() -> DebugSession
-    debugger.py        NEW DebugSession (own socket, 755 listener, keep-alive, slots 0-3, DR6)
-    fake.py            + FakeDebugger, holes, scanner additions
+    debugger.py        DebugSession (own socket, 755 listener, keep-alive, watch slots 0-3, DR6,
+                         R3 breakpoints/halt/step/threads/regs + breakpoint teardown on detach)
+    klog.py            PR-13 R2 KlogStream (async TCP port 3232 reader, fault/warn/normal classify)
+    fake.py            + FakeDebugger (R3 ops, FakeStop.fpu/kind), holes, scanner additions
   core/
     cheats.py          + Cheat.pro (compare=False)
+    freezer.py         + pause_all() / resume_all() / held ref-counted guard while stopped (AC-11.2)
     project.py         FORMAT_VERSION 5, pro_cheats (de)serialisation
     values.py          + UINT*, GREATER/LESS, GUIDED_TYPES
     pro/               NEW package (no Qt)
-      model.py         ProCheat, ProEntry, Variable
+      model.py         ProCheat, ProEntry, Variable (incl. R2 writable, slot)
       badge.py         badge(cheat) -> Badge
-      asm.py           Assembler Protocol, NasmAssembler, wrapper, dialect shim, error/map parse
+      asm.py           Assembler Protocol, NasmAssembler, wrapper, dialect shim (_SYM_ADDRESS RIP-rel equ), error/map parse
       asm_text.py      bytes -> NASM text (labels, db fallback), guided-cave adoption
-      compile.py       ProCheat -> Cheat; enable/disable rules; live variable rewrite
-      sites.py         site map, overlap, cave budget
+      compile.py       ProCheat -> Cheat; writable .data slot allocation/live edit/disable cleanup; AC-8.2..8.8
+      sites.py         site map, overlap, cave budget, slot_rooms / pro_ranges
+      patch.py         Tier 2 static safety analysis (SafetyReport) and inline NASM/hex/branch patching
+      journal.py       PR-13 R2 WriteJournal (record + reverse-order undo with read-back & conflict check)
+      templates.py     PR-10 R2 red-zone-safe NASM cave templates & HookTarget inference
+      compare.py       PR-5 R2 object memory comparator & NASM condition snippet builder
+      filters.py       PR-4 R2 WatchFilter parser/matcher + cave filter compiler
+      debug_controller.py PR-11 R3 DebugController (28 user BPs, 4 watchpoints, step/run-to, GPR/XMM, 16-entry stack)
       refpoints.py     per-entry AOB (make_signature, uniqueness), re-assemble after update
-      scan.py          regions (game data / writable / readable / module), AOB over module,
-                       paging
-      addresses.py     address list rows, set, freeze (Freezer key pro:)
-      watch_session.py PR-3: group hits by instruction, limits 60 s / 500, first/last regs
-      access_sampler.py PR-3 "what does this instruction access" over cave.sampler_code
+      scan.py          regions (game data / writable / readable / module), AOB over module, paging
+      addresses.py     address list rows, set, freeze (Freezer key pro:), JSON list save/load, Make cheat
+      watch_session.py PR-3/PR-4: group hits by instruction, limits 60 s / 500, first/last regs, filter count
+      access_sampler.py PR-3/PR-4 "what does this instruction access" over cave.sampler_code (incl. only_me filter)
   formats/
     __init__.py        + "mc4"
-    mc4.py             NEW (public key/IV, sniffing)
-    _aes.py            NEW, copied from ReaperPy aes_cbc.py (MIT header kept)
+    mc4.py             pure-Python AES-256-CBC mc4 dump/load/sniff
+    _aes.py            copied from ReaperPy aes_cbc.py (MIT header kept)
     shn.py             + sanitise option (mc4 only, decision 6)
-  ui/pro/              NEW
-    pro_window.py scanner_tab.py address_list.py code_tab.py memory_tab.py
-    watch_tab.py cheats_tab.py cave_editor.py (QPlainTextEdit + QSyntaxHighlighter)
-    export_dialog.py import_dialog.py hints.py (Pro strings)
+  ui/
+    copying.py         Ctrl+C / context-menu / Notepad formatting helpers across Simple and Pro views
+    find_wizard.py, cheats_view.py, lock_wizard.py, build_dialog.py, main_window.py
+                       + Guided -> Pro transfer & multi-row copy
+    pro/
+      pro_window.py    6-tab ProWindow + top bar (Debugger, Kernel log, Patch log, Undo last write)
+      scanner_tab.py, address_list.py, code_tab.py, memory_tab.py, watch_tab.py, access_panel.py,
+      cheats_tab.py, cave_editor.py, export_dialog.py, import_dialog.py, hints.py
+      patch_dialog.py, patch_entry_view.py, journal_dialog.py, compare_dialog.py,
+      klog_dialog.py, debug_dialog.py
   paths.py             + nasm_exe()
   settings.py          + nasm_path, pro_watch_seconds=60, pro_watch_hits=500, pro_notice_shown
-tools/fetch_nasm.py    NEW
-cheatmaker.spec        NEW (PyInstaller)
-NOTICE, licenses/      NEW
+tools/fetch_nasm.py    pinned NASM downloader
+cheatmaker.spec        PyInstaller build spec
+NOTICE, licenses/      attribution and licences
 docs/user-guide.md (Pro chapter), docs/console-tests.md (C-P*), docs/architecture-pro.md
 ```
 
@@ -379,10 +395,10 @@ class Debugger(Protocol):
     def attach(self) -> None                      # FirewallBlocked within 10 s
     def set_watch(self, slot: int, addr: int, size: int, kind: WatchKind) -> None
     def clear_watch(self, slot: int) -> None
-    def next_stop(self, timeout: float) -> StopEvent | None
+    def next_stop(self, timeout: float, *, allow_stop: bool = False) -> StopEvent | None
     def resume(self) -> None
-    def detach(self) -> None                      # clears every slot first
-    # R3: set_breakpoint, step, halt, threads, get_regs/set_regs, xmm(stop)
+    def detach(self) -> None                      # clears active breakpoints & watch slots first
+    # R3: set_breakpoint, clear_breakpoint, halt, step, threads, suspend_thread, resume_thread, get_regs, set_regs
 
 @dataclass(frozen=True)
 class StopEvent: lwpid: int; thread: str; hit: WatchHit; fpu: bytes; dr6: int; signal: int
@@ -399,25 +415,28 @@ class AsmResult:
 
 class WatchSession:   # core/pro/watch_session.py
     def __init__(self, dbg: Debugger, read: Read, addr, size, kind,
-                 seconds=60, max_hits=500, clock=..., on_update=...)
-    def run(self, cancel: threading.Event) -> list[InstructionRow]
-    # InstructionRow: offset, text, count, first: WatchHit, last: WatchHit, slot
+                 seconds=60, max_hits=500, clock=..., on_update=..., filt=None)
+    def run(self, cancel: threading.Event) -> WatchResult
+    # WatchResult.rows: InstructionRow; WatchResult.filtered_out: non-matching hit count
 ```
 
 ## Where R2 and R3 plug in
 
-| Item | Plugs into | Change |
+Dialog-based tools (`Compare objects`, `Patch log`, `Kernel log`, and `Debugger`) launch from tabs
+or `ProWindow`'s top bar rather than adding tabs, preserving `ProWindow.tabs.count() == 6`.
+
+| Item | Plugs into | Status / Notes |
 |---|---|---|
-| PR-4 filters | `watch_session` (a PC-side predicate on `StopEvent`); `access_sampler` (`cave._filter_check`) | No model change |
-| PR-5 player vs enemy | new `ui/pro/compare_tab.py` over `cave.guess_fields`; "Use as condition" inserts text into `cave_editor` | — |
-| PR-10 templates | `core/pro/templates.py`: snippets formatted by `asm_text` from `cave.effect_code` builders | AC-10.1 compares bytes with the guided builder |
-| PR-13 journal / kernel log | wraps `pro_write`; `console/klog.py` (port 3232, its own slot) | — |
-| PR-7 editing | `memory_tab` → `pro_write` | — |
-| Writable variables | `Variable.slot` placed with `cave.find_slot` (data), RIP-relative from the cave | adds a field to format 5 (still v5, optional key) |
-| Presets / master code | export layer, after S-P8 | — |
-| `.reapproj` import | `formats/reapproj.py` → ProCheat | — |
-| Docking | swap `QTabWidget` for `QDockWidget`s in `pro_window` | — |
-| R3 debugger | `DebugSession` methods from the command table; `ui/pro/debug_tab.py`; stack walk adapted from ReaperPy `unwind.py` (MIT); XMM from `StopEvent.fpu` | Gated on S-P4 to S-P7 |
+| PR-4 filters | `core/pro/filters.py`; `WatchSession` PC-side filter (`WatchResult.filtered_out`); `access_sampler` (`cave.sampler_code(..., only_me=...)`); filter bars in `WatchTab` / `AccessPanel` | Implemented; no `.cmproj` change |
+| PR-5 player vs enemy | `core/pro/compare.py` (`guess_fields`) + `ui/pro/compare_dialog.py` launched from `AccessPanel`; "Use as condition" inserts into `CaveEditor` or clipboard | Implemented as dialog (`Compare objects...`) |
+| PR-10 templates | `core/pro/templates.py` + `CaveEditor` **Insert template...** menu | Implemented; red-zone-safe NASM matching `HookTarget` |
+| PR-13 journal / kernel log | `core/pro/journal.py` (`ProWriter` hooks) + `ui/pro/journal_dialog.py`; `console/klog.py` (port 3232, own socket) + `ui/pro/klog_dialog.py` | Implemented (`Patch log`, `Undo last write`, `Kernel log` in top bar) |
+| PR-7 editing | `MemoryTab` hex byte double-click, **Edit hex bytes...**, editable inspector, `Follow pointer` + history | Implemented; all writes go through `WriteJournal` |
+| Writable variables | `Variable.writable` / `Variable.slot` placed via `cave.find_slot` in `.data`; `_SYM_ADDRESS` RIP-relative `equ` shim in `asm.py`; `CheatsTab` `Writable` checkbox column | Implemented; keeps `.cmproj` `FORMAT_VERSION = 5` (`writable=False` omits extra keys) |
+| Presets / master code | export layer, after S-P8 | Deferred (gated on S-P8) |
+| `.reapproj` import | `formats/reapproj.py` → ProCheat | Deferred |
+| Docking | swap `QTabWidget` for `QDockWidget`s in `pro_window` | Deferred |
+| R3 debugger | `DebugSession` / `FakeDebugger` R3 opcodes (`MAX_BREAKPOINTS=30`, `TEMP_BP_SLOTS=(28, 29)`, `FXSAVE_XMM_OFFSET=0xA0`), `Freezer.pause_all` / `resume_all`, `core/pro/debug_controller.py`, `ui/pro/debug_dialog.py`, `CodeTab` context action | Implemented; gated on console spikes S-P4 to S-P7 |
 
 ## Trade-offs & risks
 

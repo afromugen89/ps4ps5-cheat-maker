@@ -24,18 +24,22 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import iced_x86 as ix
 
 from cheatmaker.console.client import WatchHit
 from cheatmaker.core import cave as cv
 from cheatmaker.core.cheats import Cheat
-from cheatmaker.core.locker import MAX_INSN, touches_memory
+from cheatmaker.core.locker import MAX_INSN, Read, touches_memory
 from cheatmaker.core.pro import sites
 from cheatmaker.core.pro.asm import insn_text
 from cheatmaker.core.pro.compile import DISABLE_WAIT, ProWriter
 from cheatmaker.core.session import SAMPLER_TABLE, Session
 from cheatmaker.errors import LockFailed, TableInUse
+
+if TYPE_CHECKING:
+    from cheatmaker.core.pro.filters import WatchFilter
 
 log = logging.getLogger(__name__)
 
@@ -111,11 +115,19 @@ def rows_from(counts: Counter[int], operand: Operand) -> list[AccessRow]:
     return sorted(rows, key=lambda r: (-r.count, r.address))
 
 
-def accesses_from_hits(hits: Iterable[WatchHit], operand: Operand) -> list[AccessRow]:
+def accesses_from_hits(
+    hits: Iterable[WatchHit],
+    operand: Operand,
+    *,
+    filt: WatchFilter | None = None,
+    read: Read | None = None,
+) -> list[AccessRow]:
     """The watch offered instead (AC-3.5): an execute watch's hits carry the registers
     before the instruction runs, so base + disp is what it is about to touch."""
     name = operand.base_name
-    counts: Counter[int] = Counter(h.regs[name] for h in hits if name in h.regs)
+    counts: Counter[int] = Counter(
+        h.regs[name] for h in hits if name in h.regs and (filt is None or filt.matches_hit(h, read))
+    )
     return rows_from(counts, operand)
 
 
@@ -163,6 +175,7 @@ def sample(
     reserved: Sequence[sites.Range] = (),
     enabled: Iterable[Cheat] = (),
     on_update: Callable[[list[AccessRow], int], None] | None = None,
+    filt: cv.Filter | WatchFilter | None = None,
 ) -> SampleResult:
     """Sample what the instruction at ``site`` accesses for ``seconds`` (AC-3.4).
     ``reserved``: module-offset rooms the sampler cave must keep out of (Pro caves,
@@ -173,6 +186,11 @@ def sample(
     enabled = list(enabled)
     refuse_patched(site, 1, enabled, game.module_base)  # a cheat's bytes aren't the game's
     operand = operand_at(read(site, MAX_INSN), site)
+    cave_filt = (
+        filt.to_cave_filter(operand.base_name)
+        if filt is not None and hasattr(filt, "to_cave_filter")
+        else filt
+    )
     span = cv.hook_span(read, site)
     orig = b"".join(read(i.ip, i.len) for i in span)
     refuse_patched(site, len(orig), enabled, game.module_base)  # the whole jump
@@ -184,7 +202,9 @@ def sample(
     except LockFailed as exc:
         log.info("action=pro_sample site=%#x result=no_room reason=%s", site, exc)
         raise NoRoomForSampler(NO_ROOM.format(reason=exc)) from exc
-    code = cv.sampler_code(span, cv.Target(operand.base, operand.disp), table, cave)
+    code = cv.sampler_code(
+        span, cv.Target(operand.base, operand.disp), table, cave, only_me=cave_filt
+    )
     counts: Counter[int] = Counter()
     polls, cancelled = 0, False
     hook = cv.jmp_patch(site, cave, len(orig))

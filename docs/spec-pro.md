@@ -1,8 +1,10 @@
-# Cheat Maker Pro: refined specification (DRAFT, 2026-11-21)
+# Cheat Maker Pro: refined specification
 
-Status: DRAFT. Recommended answers are filled in as defaults; each one marked `[OPEN: ...]` needs
-Kein's confirmation. The source draft is `cheat-maker-pro-draft.md`, and the challenges are in
-`cheat-maker-pro-review.md`.
+Status: R1, R2 (`PR-4`, `PR-5`, `PR-7` editing, `PR-8` writable variables, `PR-10`, `PR-13`), and
+R3 (`PR-11` interactive debugger) — plus Guided→Pro hand-off, multi-row clipboard copy, static
+safety analysis, quick NOP test, and inline instruction patching — are implemented and verified on
+`FakeConsole` and loopback sockets. Real-console spikes S-P1 to S-P8 remain required before
+marking hardware behaviour verified.
 
 ## 1. Goal
 
@@ -18,15 +20,12 @@ can't recreate.
 
 ## 2. Release plan
 
-| Release | Items | Gate |
+| Release | Items | Gate / Status |
 |---|---|---|
 | R0 (no build) | Kein uses ReaperPy as it is on his PS5 for about a week (spike S-P0) | – |
-| R1 | PR-1 Pro window, PR-2 manual scanner, PR-3 find what writes/accesses (watchpoints), PR-6 code view, PR-7 memory view (read-only), PR-8 cheat editor (patch/NOP/cave, constant variables), PR-9 reference points, PR-12 export json/shn/mc4, PR-14 import | S-P1, S-P2 pass for the register and access parts of PR-3 |
-| R2 | PR-4 filters, PR-5 player vs enemy, PR-10 check templates, PR-13 journal + kernel log, PR-7 editing, writable variables, presets, `.reapproj` import, docking | S-P8 for presets / master code |
-| R3 | PR-11 debugger (break, step, halt, registers incl. XMM, stack) | S-P4 to S-P7 pass |
-
-[OPEN: Kein to confirm the R1 cut and to say what the video's "second method" (40:55) does.]
-[OPEN: build or adopt. Default: extend Cheat Maker and copy chosen ReaperPy (MIT) modules with credit in NOTICE.]
+| R1 | PR-1 Pro window, PR-2 manual scanner, PR-3 find what writes/accesses (watchpoints), PR-6 code view, PR-7 memory view (read-only), PR-8 cheat editor (patch/NOP/cave, constant variables), PR-9 reference points, PR-12 export json/shn/mc4, PR-14 import | Implemented; S-P1, S-P2 remain open for console register/access verification |
+| R2 | Implemented: PR-4 filters, PR-5 player vs enemy (`Compare objects`), PR-7 editing, PR-8 writable `.data` variables, PR-10 cave templates, PR-13 journal + kernel log, Guided→Pro hand-off, clipboard copy, safety/inline patching. Deferred: presets, `.reapproj` import, docking | Presets / master code gated on S-P8; rest verified on `FakeConsole` |
+| R3 | PR-11 debugger (break, step in/over/out, run-to, halt, threads, registers incl. XMM, stack) | Implemented on `FakeDebugger` / loopback; hardware sign-off gated on S-P4 to S-P7 |
 
 ## 3. Constraints
 
@@ -129,10 +128,10 @@ AC-6.2 Given a site already patched by an active cheat, Then the line shows the 
 A hex view of 4 KiB at a time with a value inspector (all PR-2 types at the selected byte). R2: edit bytes (journaled, PR-13).
 AC-7.1 Given an unreadable address, Then the view shows "?? " for those bytes and doesn't disconnect.
 
-### PR-8 Cheat editor (R1)
+### PR-8 Cheat editor (R1 + R2)
 - A cheat is a name plus one or more **entries**: Bytes (on bytes, recorded off bytes), NOP (instruction-aligned length), or Cave (assembly text).
 - Cave entries: NASM-like Intel syntax; symbols given by the app: `hook` (the patched site), `return` (the first byte after the instructions covered by the jump), `original` (a macro emitting the covered instructions), and each variable by name. Labels are allowed. The app puts the cave in the module's spare code space (`find_cave`) and writes `jmp cave` + NOPs at the hook (`hook_span` rules: no call or branch inside the covered span).
-- Variables (R1): read-only constants (`int8`…`int64`, `float`, `double`) with a value and a comment, placed in the cave. Writable variables (data slot) come in R2.
+- Variables: read-only constants (`int8`…`int64`, `float`, `double`) placed in the cave, plus R2 writable variables (`Variable.writable`, optional `Variable.slot` placed in `.data` via `cave.find_slot` and referenced RIP-relatively by name while keeping `.cmproj` format 5).
 - Bytes are shown next to the source; the cave size and the free space are shown.
 
 AC-8.1 Given a cave source, When typing stops, Then within 0.5 s either the bytes are shown or the first error is shown with its line number and the assembler's message.
@@ -155,7 +154,7 @@ Insertable snippets for the cave editor: compare a field, compare a register, sk
 AC-10.1 Given any template inserted into an empty cave with `original` and `jmp return`, Then it assembles, and on FakeConsole it gives the same bytes as the matching guided builder.
 
 ### PR-11 Debugger (R3, gated on S-P4 to S-P7)
-Attach for a session; up to [OPEN: N from S-P5] software breakpoints and 4 hardware watchpoints; continue, step in/over/out, run to, halt/resume; registers (general, flags, XMM0-15) viewable and editable while stopped; stack with return addresses; thread list.
+Attach for a session; up to 30 software breakpoint slots (28 user breakpoints in slots `0–27`, plus 2 reserved internal slots `28–29` for step-over / run-to) and 4 hardware watchpoints; continue, step in/over/out, run to, halt/resume; registers (general, flags, XMM0-15) viewable and editable while stopped; 16-entry stack with return addresses; thread list (suspend/resume).
 AC-11.1 Given a breakpoint is hit, Then the stop view shows the thread, the registers and 16 stack entries within 1 s.
 AC-11.2 Given a thread is stopped, Then the keep-alive never reconnects the debugger connection, and scans and the freezer are paused with a notice.
 AC-11.3 Given Detach, Then all breakpoints and watchpoints are removed, and the game runs.

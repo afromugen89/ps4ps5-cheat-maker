@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QProgressBar,
     QPushButton,
     QTableWidget,
@@ -27,6 +28,7 @@ from cheatmaker.core.pro import scan as sc
 from cheatmaker.core.pro.addresses import place_text
 from cheatmaker.core.values import Compare, ValueType
 from cheatmaker.errors import ScanCancelled
+from cheatmaker.ui import copying
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.pro import hints
 from cheatmaker.ui.pro.address_list import parse_value
@@ -57,6 +59,7 @@ class ScannerTab(ProTab):
         self.scan = sc.ProScan(ctl.session)
         self.add_address: Callable[[int, ValueType], None] = lambda a, t: None  # the window
         self.show_code: Callable[[int], None] = lambda addr: None
+        self.show_memory: Callable[[int], None] = lambda addr: None
         self.clock: Callable[[], float] = time.monotonic
         self.hits: list[ScanHit] = []
         self.aob_hits: list[int] = []
@@ -139,6 +142,8 @@ class ScannerTab(ProTab):
         self.table.cellDoubleClicked.connect(lambda row, _c: self._add_rows([row]))
         self.aob_btn.clicked.connect(self.do_aob)
         self.aob.returnPressed.connect(self.do_aob)
+        copying.install_copy_shortcut(self.table, self.copy_rows)
+        copying.bind_context_menu(self.table, self._build_menu)
         self._set_compares()
 
     # -- state ----------------------------------------------------------------------------
@@ -317,8 +322,88 @@ class ScannerTab(ProTab):
         if picked:
             self.msgs.say(hints.ADDED.format(n=len(picked)))
 
+    def _selected_indices(self) -> list[int]:
+        return sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+
     def do_add(self) -> None:
-        self._add_rows(sorted({i.row() for i in self.table.selectionModel().selectedRows()}))
+        self._add_rows(self._selected_indices())
+
+    def copy_addresses(self) -> None:
+        rows = self._selected_indices()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        game = self.game
+        addrs = (
+            [self.aob_hits[r] for r in rows if r < len(self.aob_hits)]
+            if self.aob_hits
+            else [self.hits[r].address for r in rows if r < len(self.hits)]
+        )
+        if not addrs:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        if copying.copy_text("\n".join(place_text(a, game) for a in addrs)):
+            msg = hints.COPIED if len(addrs) == 1 else hints.COPIED_LINES.format(n=len(addrs))
+            self.msgs.say(msg)
+
+    def copy_rows(self) -> None:
+        rows = self._selected_indices()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        game = self.game
+        if self.aob_hits:
+            lines = [place_text(self.aob_hits[r], game) for r in rows if r < len(self.aob_hits)]
+        else:
+            lines = []
+            for r in rows:
+                if r >= len(self.hits):
+                    continue
+                h = self.hits[r]
+                cols = (
+                    place_text(h.address, game),
+                    self._decode(h, h.value),
+                    self._decode(h, h.previous),
+                    self._decode(h, h.first),
+                )
+                lines.append("\t".join(c for c in cols if c))
+        if not lines:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        if copying.copy_text("\n".join(lines)):
+            msg = hints.COPIED if len(lines) == 1 else hints.COPIED_LINES.format(n=len(lines))
+            self.msgs.say(msg)
+
+    def _show_selected_code(self) -> None:
+        rows = self._selected_indices()
+        if len(rows) == 1 and self.aob_hits and rows[0] < len(self.aob_hits):
+            self.show_code(self.aob_hits[rows[0]])
+
+    def _show_selected_memory(self) -> None:
+        rows = self._selected_indices()
+        if len(rows) != 1:
+            return
+        k = rows[0]
+        if self.aob_hits and k < len(self.aob_hits):
+            self.show_memory(self.aob_hits[k])
+        elif k < len(self.hits):
+            self.show_memory(self.hits[k].address)
+
+    def _build_menu(self, menu: QMenu) -> None:
+        rows = self._selected_indices()
+        if not rows:
+            return
+        one = len(rows) == 1
+        menu.addAction(hints.COPY_ADDRESS if one else hints.COPY_ADDRESSES, self.copy_addresses)
+        menu.addAction(hints.COPY_ROWS, self.copy_rows)
+        menu.addSeparator()
+        if self.aob_hits:
+            act_code = menu.addAction(hints.SHOW_CODE, self._show_selected_code)
+            act_code.setEnabled(one)
+        else:
+            menu.addAction("Add to address list", self.do_add)
+        act_mem = menu.addAction(hints.SHOW_MEMORY, self._show_selected_memory)
+        act_mem.setEnabled(one)
 
     # -- AOB over the game's code ---------------------------------------------------------------
     def do_aob(self) -> None:

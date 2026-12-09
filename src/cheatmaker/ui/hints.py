@@ -464,3 +464,10 @@ TRACE_HOW = {
 }
 PRO_BUSY = "{name} is being changed in the Pro window. Try again in a moment."
 PRO_ALREADY_ON = "{name} was already on in the game."
+OPEN_IN_PRO_ADDR = "Open in Pro"
+OPEN_IN_PRO_WATCH = "Watch in Pro"
+OPEN_IN_PRO_MEM = "Memory in Pro"
+OPEN_IN_PRO_CODE = "Code in Pro"
+OPEN_IN_PRO_CHEAT = "Edit in Pro"
+COPY_SELECTED = "Copy selected"
+COPY_ADDRESS = "Copy address"

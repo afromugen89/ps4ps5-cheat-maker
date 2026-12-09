@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -14,7 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cheatmaker.console.client import WatchKind
 from cheatmaker.core.cheats import Cheat
+from cheatmaker.core.values import ValueType
 from cheatmaker.logs import read_latest_log
 from cheatmaker.ui import hints
 from cheatmaker.ui.build_dialog import MakeItWorkDialog
@@ -75,8 +79,15 @@ class MainWindow(QMainWindow):
         self.pro_btn.clicked.connect(self.open_pro)
         self.cheats.open_lock = self.open_lock
         self.cheats.open_build = self.open_build
+        self.cheats.open_in_pro = self.open_cheat_in_pro
+        self.cheats.send_to_pro_address = self.send_to_pro_addresses
+        self.cheats.watch_in_pro = self.send_to_pro_watch
+        self.cheats.show_in_pro_code = self.send_to_pro_code
         self.find.open_build = self.open_build
         self.find.open_trace = self.open_trace
+        self.find.open_in_pro = self.send_to_pro_addresses
+        self.find.watch_in_pro = self.send_to_pro_watch
+        self.find.show_in_pro_memory = self.send_to_pro_memory
         self.cheats.open_save = self.open_save
         self.cheats.finder.open_search = self.open_search
         ctl.cheats_changed.connect(self._cheat_added)
@@ -114,7 +125,9 @@ class MainWindow(QMainWindow):
     def open_lock(self, cheat: Cheat) -> None:
         if self._carry_busy() or self._edited_in_pro(cheat):
             return
-        LockWizard(self.ctl, cheat, self).exec()
+        wiz = LockWizard(self.ctl, cheat, self)
+        wiz.open_in_pro_code = self.send_to_pro_code
+        wiz.exec()
 
     def open_build(self, **kw) -> None:
         """Make it work (spec-cheat-builder) from Find or My cheats."""
@@ -123,6 +136,8 @@ class MainWindow(QMainWindow):
         self.make_build_dialog(**kw).exec()
 
     def make_build_dialog(self, **kw) -> MakeItWorkDialog:
+        kw.setdefault("open_in_pro_code", self.send_to_pro_code)
+        kw.setdefault("watch_in_pro", self.send_to_pro_watch)
         return MakeItWorkDialog(self.ctl, parent=self, **kw)
 
     def open_trace(self, **kw) -> None:
@@ -149,6 +164,31 @@ class MainWindow(QMainWindow):
         self.pro.raise_()
         self.pro.activateWindow()
         self.pro.show_safety_notice()
+
+    def send_to_pro_addresses(self, items: Sequence[tuple[int, ValueType, str, str]]) -> None:
+        self.open_pro()
+        assert self.pro is not None
+        self.pro.receive_addresses(items)
+
+    def send_to_pro_watch(self, addr: int, size: int, kind: WatchKind = "write") -> None:
+        self.open_pro()
+        assert self.pro is not None
+        self.pro.watch_address(addr, size, kind)
+
+    def send_to_pro_memory(self, addr: int) -> None:
+        self.open_pro()
+        assert self.pro is not None
+        self.pro.show_memory_at(addr)
+
+    def send_to_pro_code(self, addr: int) -> None:
+        self.open_pro()
+        assert self.pro is not None
+        self.pro.show_code_at(addr)
+
+    def open_cheat_in_pro(self, cheat: Cheat) -> None:
+        self.open_pro()
+        assert self.pro is not None
+        self.pro.open_cheat(cheat)
 
     def show_first_run_warning(self) -> None:
         """AC-8.3: once, on first run."""
