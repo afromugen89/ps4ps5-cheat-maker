@@ -158,14 +158,30 @@ def _scratch(avoid) -> tuple:
     return regs[0], regs[1]
 
 
-def sampler_code(span: list[ix.Instruction], target: Target, table: int, cave: int) -> bytes:
+def sampler_code(
+    span: list[ix.Instruction],
+    target: Target,
+    table: int,
+    cave: int,
+    *,
+    only_me: Filter | None = None,
+) -> bytes:
     """Record the object register into a 64-slot table, then run the original code."""
     back = span[-1].next_ip
     a, b = _scratch(target.base)
     C, Ins = ix.Code, ix.Instruction
+    skip_ip = 0xFFFF_0000
+    tail = [*_unstack(), *[i.copy() for i in span], Ins.create_branch(C.JMP_REL32_64, back)]
+    check: list[ix.Instruction] = []
+    if only_me is not None:
+        tail[0] = _label(tail[0], skip_ip)
+        check = [
+            *_filter_check(target.base, only_me),
+            Ins.create_branch(C.JNE_REL32_64, skip_ip),
+        ]
     body = [
-        Ins.create_reg_mem(C.LEA_R64_M, ix.Register.RSP, _mem(ix.Register.RSP, -RED_ZONE)),
-        Ins.create(C.PUSHFQ),
+        *_stack(),
+        *check,
         Ins.create_reg(C.PUSH_R64, a),
         Ins.create_reg(C.PUSH_R64, b),
         Ins.create_reg_reg(C.MOV_R64_RM64, a, target.base),
@@ -175,10 +191,7 @@ def sampler_code(span: list[ix.Instruction], target: Target, table: int, cave: i
         Ins.create_mem_reg(C.MOV_RM64_R64, _mem(b, 0, a, 8), target.base),
         Ins.create_reg(C.POP_R64, b),
         Ins.create_reg(C.POP_R64, a),
-        Ins.create(C.POPFQ),
-        Ins.create_reg_mem(C.LEA_R64_M, ix.Register.RSP, _mem(ix.Register.RSP, RED_ZONE)),
-        *[i.copy() for i in span],
-        Ins.create_branch(C.JMP_REL32_64, back),
+        *tail,
     ]
     return _encode(body, cave)
 

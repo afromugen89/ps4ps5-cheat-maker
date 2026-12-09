@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cheatmaker.console.client import WatchKind
 from cheatmaker.core import cave as cv
 from cheatmaker.core import linked
 from cheatmaker.core import pointers as ptr
@@ -74,7 +76,7 @@ from cheatmaker.core.values import (
     parse_percent,
 )
 from cheatmaker.errors import ConsoleBusy, ReadFailed
-from cheatmaker.ui import hints
+from cheatmaker.ui import copying, hints
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.hit_test_dialog import HitTestDialog
 from cheatmaker.ui.pointer_dialog import PointerDialog
@@ -148,6 +150,11 @@ class FindWizard(QWidget):
         self.verdicts: dict[tuple[int, ValueType], Result] = {}
         self.open_build: Callable[..., None] = lambda **kw: None  # MainWindow.open_build
         self.open_trace: Callable[..., None] = lambda **kw: None  # MainWindow.open_trace
+        self.open_in_pro: Callable[[list[tuple[int, ValueType, str, str]]], None] = lambda items: (
+            None
+        )
+        self.watch_in_pro: Callable[[int, int, WatchKind], None] = lambda addr, size, kind: None
+        self.show_in_pro_memory: Callable[[int], None] = lambda addr: None
         self._search_gen = 0  # bumped when the search ends: a running check's results drop
         self._scan_gen = 0  # bumped by Start over: a running scan's late answer is dropped
         # Searches stopped by Start over whose worker hasn't ended yet: no new search may
@@ -294,14 +301,14 @@ class FindWizard(QWidget):
         self.table.setHorizontalHeaderLabels(["Value now", "Address"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         # Groups of linked copies (AC-G4): one row per group, expand to see every address.
         self.tree = QTreeWidget()
         self.tree.setColumnCount(4)
         self.tree.setHeaderLabels(["Value now", "Stored as", "Notes", "Address"])
         self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.tree.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.tree.setVisible(False)
         self.tree.setToolTip(hints.FIND_GROUPS)
 
@@ -315,6 +322,7 @@ class FindWizard(QWidget):
         self.make_btn = QPushButton("Make a cheat")
         self.build_btn = QPushButton(hints.BUILD_BUTTON)
         self.build_btn.setToolTip(hints.BUILD_BUTTON_TIP)
+        self.pro_btn = QPushButton(hints.OPEN_IN_PRO_ADDR)
 
         top = QHBoxLayout()
         for w in (
@@ -357,6 +365,7 @@ class FindWizard(QWidget):
             self.template,
             self.make_btn,
             self.build_btn,
+            self.pro_btn,
         ):
             act.addWidget(w)
         if hints.TRACE_TESTED:
@@ -407,6 +416,7 @@ class FindWizard(QWidget):
         self.freeze_btn.clicked.connect(self.do_freeze)
         self.make_btn.clicked.connect(self.do_make)
         self.build_btn.clicked.connect(self.do_build)
+        self.pro_btn.clicked.connect(self.do_open_in_pro)
         self.trace_btn.clicked.connect(self.do_trace)
         self.add_btn.clicked.connect(self.do_add_address)
         self.add_addr.returnPressed.connect(self.do_add_address)
@@ -416,6 +426,10 @@ class FindWizard(QWidget):
         self.tree.itemSelectionChanged.connect(self._update_buttons)
         self.show_n.valueChanged.connect(self._set_show_limit)
         self.filter.textChanged.connect(lambda _t: self._fill_table())
+        copying.install_copy_shortcut(self.table, self.copy_selected)
+        copying.install_copy_shortcut(self.tree, self.copy_selected)
+        copying.bind_context_menu(self.table, self._build_menu)
+        copying.bind_context_menu(self.tree, self._build_menu)
 
         self.timer = QTimer(self)
         self.timer.setInterval(LIVE_MS)
@@ -470,6 +484,8 @@ class FindWizard(QWidget):
         sel = ready and self.selected() is not None and self.selected().address != 0
         for w in (self.set_btn, self.freeze_btn, self.make_btn, self.build_btn):
             w.setEnabled(sel)
+        has_addr = any(self.rows[i].address != 0 for i in self._selected_rows())
+        self.pro_btn.setEnabled(ready and has_addr)
         # one debugger job at a time: not while Lock it / Make it work / a check runs
         can_trace = sel and not self.ctl.tasks.busy
         if not hints.TRACE_TESTED:  # in the Advanced box: only with Advanced on
@@ -491,6 +507,24 @@ class FindWizard(QWidget):
         """The list shows groups (the tree) instead of one row per match."""
         return bool(self.groups)
 
+    def _selected_rows(self) -> list[int]:
+        if self.grouped:
+            out: list[int] = []
+            seen: set[int] = set()
+            for item in self.tree.selectedItems():
+                i = item.data(0, ROW)
+                if isinstance(i, int) and 0 <= i < len(self.rows) and i not in seen:
+                    seen.add(i)
+                    out.append(i)
+            return out
+        return sorted(
+            {
+                idx.row()
+                for idx in self.table.selectionModel().selectedRows()
+                if idx.row() < len(self.rows)
+            }
+        )
+
     def _selected_row(self) -> int | None:
         if self.grouped:
             items = self.tree.selectedItems()
@@ -504,6 +538,74 @@ class FindWizard(QWidget):
     def selected(self) -> Match | None:
         i = self._selected_row()
         return None if i is None else self.rows[i]
+
+    def _row_meta(self, i: int) -> tuple[int, ValueType, str, str]:
+        m = self.rows[i]
+        vtype = (
+            self.row_types[i]
+            if i < len(self.row_types)
+            else (self.ctl.scanner.vtype or ValueType.INT32)
+        )
+        notes: list[str] = []
+        chain = self.row_chains[i] if i < len(self.row_chains) else None
+        if chain is not None:
+            notes.append(f"pointer: {chain.label()}")
+        t = self._traced_for(m.address, vtype)
+        if t is not None:
+            notes.append(f"{t.way.label()}, {t.notes()}")
+        r = self.verdicts.get((m.address, vtype)) if i < self._n_matches else None
+        if r is not None:
+            notes.append(r.verdict.short)
+        return (m.address, vtype, "", "; ".join(notes))
+
+    def do_open_in_pro(self) -> None:
+        items = [self._row_meta(i) for i in self._selected_rows() if self.rows[i].address != 0]
+        if items:
+            self.open_in_pro(items)
+
+    def do_watch_in_pro(self, kind: WatchKind = "write") -> None:
+        picked = [i for i in self._selected_rows() if self.rows[i].address != 0]
+        if len(picked) == 1:
+            addr, vt, _desc, _comment = self._row_meta(picked[0])
+            self.watch_in_pro(addr, vt.size, kind)
+
+    def do_memory_in_pro(self) -> None:
+        picked = [i for i in self._selected_rows() if self.rows[i].address != 0]
+        if len(picked) == 1:
+            self.show_in_pro_memory(self.rows[picked[0]].address)
+
+    def copy_addresses(self) -> None:
+        picked = [i for i in self._selected_rows() if self.rows[i].address != 0]
+        if not picked:
+            return
+        if copying.copy_text("\n".join(f"{self.rows[i].address:#x}" for i in picked)):
+            self.ctl.message.emit("Copied address(es).")
+
+    def copy_selected(self) -> None:
+        picked = self._selected_rows()
+        if not picked:
+            return
+        lines = [f"{self._row_text(i)}\t{self.rows[i].address:#x}" for i in picked]
+        if copying.copy_text("\n".join(lines)):
+            self.ctl.message.emit("Copied match row(s).")
+
+    def _build_menu(self, menu: QMenu) -> None:
+        picked = self._selected_rows()
+        valid = [i for i in picked if self.rows[i].address != 0]
+        if not picked:
+            return
+        menu.addAction(hints.COPY_ADDRESS, self.copy_addresses).setEnabled(bool(valid))
+        menu.addAction(hints.COPY_SELECTED, self.copy_selected)
+        if valid:
+            menu.addSeparator()
+            menu.addAction(hints.OPEN_IN_PRO_ADDR, self.do_open_in_pro)
+            one = len(valid) == 1
+            act_w = menu.addAction(hints.OPEN_IN_PRO_WATCH, lambda: self.do_watch_in_pro("write"))
+            act_w.setEnabled(one)
+            act_a = menu.addAction("Watch accesses in Pro", lambda: self.do_watch_in_pro("access"))
+            act_a.setEnabled(one)
+            act_m = menu.addAction(hints.OPEN_IN_PRO_MEM, self.do_memory_in_pro)
+            act_m.setEnabled(one)
 
     def _on_scan_progress(self, item: tuple[int, float]) -> None:
         gen, fraction = item

@@ -142,9 +142,47 @@ CODE_MAKE_NOP = "Make NOP entry"
 CODE_MAKE_CAVE = "Make cave entry"
 MAKE_ENTRY_TIP = "Add it to the Pro cheat picked in the Cheats tab, or make a new cheat."
 
-# -- Memory view (PR-7, read-only) ----------------------------------------------------------------
-MEMORY = "Type an address and press Go. ?? marks memory the game doesn't have. Read-only for now."
+# -- Memory view (PR-7) ---------------------------------------------------------------------------
+MEMORY = (
+    "Type an address and press Go. ?? marks memory the game doesn't have. Double-click a hex byte "
+    "or type in the inspector and press Enter to write."
+)
 MEMORY_SELECTED = "At {place}:"
+MEMORY_WROTE = "Wrote {n} byte(s) at {place}."
+MEMORY_EDIT_BYTES = "Edit hex bytes..."
+MEMORY_EDIT_BYTES_PROMPT = "Hex bytes to write at {place}:"
+MEMORY_FOLLOW_PTR = "Follow pointer"
+MEMORY_FOLLOWED = "Followed pointer to {place}."
+MEMORY_NO_POINTER = "No readable non-zero 8-byte pointer here."
+MEMORY_INSPECT_TIP = "Edit this value and press Enter to write it to game memory."
+
+# -- Cave editor templates & snippets (PR-10 R2) ------------------------------------------------
+CAVE_TEMPLATES_BTN = "Insert template..."
+COPY_SOURCE = "Copy asm"
+CAVE_TEMPLATE_INSERTED = "Inserted template: {name}."
+
+# -- Object comparator (PR-5 R2) ----------------------------------------------------------------
+COMPARE_BUTTON = "Compare objects..."
+COMPARE_TITLE = "Compare objects"
+COMPARE_HINT = (
+    "Pick your object, then pick a field that tells it apart from the others (best candidates are "
+    "listed first). Use as condition adds a check to your active cave."
+)
+COMPARE_PLAYER = "Player object:"
+COMPARE_REG = "Base register:"
+COMPARE_REREAD = "Re-read"
+COMPARE_UNIQUE_ONLY = "Only fields unique to player"
+COMPARE_HIDE_SAME = "Hide fields with identical values"
+COMPARE_COPY = "Copy condition"
+COMPARE_USE = "Use as condition"
+COMPARE_INSERTED = "Added player-only condition to the active cave."
+COMPARE_NO_CAVE = (
+    "Copied condition to clipboard. Open an editable cave in Cheats to insert it directly."
+)
+COMPARE_SUMMARY = "Comparing {player} against {n} other object(s) over {size:#x} bytes."
+COMPARE_NONE = (
+    "No fields match the current filters. Untick the filter boxes to see all non-zero fields."
+)
 
 # -- Scanner and address list (PR-2) -----------------------------------------------------------
 SCANNER = (
@@ -163,6 +201,15 @@ ADDED = "Added {n} address(es) to the address list."
 POINTER_FOUND = "Pointer path for {place}: {chain}"
 FIND_WRITES = "Find what writes"
 FIND_ACCESSES = "Find what accesses"
+ADDR_MAKE_CHEAT = "Make cheat"
+ADDR_MADE_ONE = "Added “{name}” to My cheats."
+ADDR_MADE_MANY = "Added {n} cheats to My cheats."
+ADDR_SAVE_LIST = "Save list..."
+ADDR_LOAD_LIST = "Load list..."
+ADDR_SAVE_TITLE = "Save address list"
+ADDR_LOAD_TITLE = "Load address list"
+ADDR_SAVED_LIST = "Saved {n} address(es) to {path}."
+ADDR_LOADED_LIST = "Loaded {n} address(es) from {path}."
 
 # -- messages (the Pro window's status line) -------------------------------------------------
 WRITE_FAILED = "The PS5 didn't take the new bytes ({reason}). Check the game is running."
@@ -180,3 +227,115 @@ ALREADY_ON = "{name} was already on in the game."
 FREEZE_NOT_IN_PRO = (
     "A freeze cheat can't be edited in Pro. Use Lock it or Make it work on it first."
 )
+
+# -- Clipboard, context menus, and live refresh -------------------------------------------------
+COPIED = "Copied to clipboard."
+COPIED_LINES = "Copied {n} line(s) to clipboard."
+COPIED_NOTHING = "Select at least one row to copy."
+COPY_DISASSEMBLY = "Copy disassembly"
+COPY_INSTRUCTIONS = "Copy instructions only"
+COPY_ADDRESS = "Copy address"
+COPY_ADDRESSES = "Copy addresses"
+COPY_BYTES = "Copy bytes"
+COPY_ROWS = "Copy rows"
+COPY_REGISTERS = "Copy registers"
+SHOW_MEMORY = "Show in Memory"
+AUTO_REFRESH = "Auto-refresh"
+AUTO_REFRESH_TIP = "Refresh live values every second."
+PRO_RECEIVED_ADDRESS = "Added {n} address(es) from guided mode."
+PRO_OPENED_CHEAT = "Opened “{name}” in Pro."
+
+# -- Safety analysis, inline patch dialog, and quick test ---------------------------------------
+SAFETY_LABELS = {"safe": "Safe", "risky": "Risky", "dangerous": "Dangerous"}
+UNSAFE_NOP_TITLE = "This patch might crash or misbehave"
+UNSAFE_NOP_BODY = "{detail}\n\n{question}"
+UNSAFE_NOP_ADD = "Add this NOP entry anyway?"
+UNSAFE_NOP_TEST = "Test this NOP in the live game anyway?"
+UNSAFE_PATCH_ASK = "Apply this patch anyway?"
+CODE_PATCH = "Patch..."
+CODE_TEST_NOP = "Test NOP"
+CODE_RESTORE_TEST = "Restore test"
+CODE_KEEP_TEST = "Keep test as cheat"
+CODE_TEST_ACTIVE = "Testing NOP at {place} ({n} bytes). Click Restore test to undo."
+CODE_TEST_RESTORED = "Restored original bytes at {place}."
+CODE_TEST_NOT_CONTIGUOUS = "Select one instruction or one contiguous block of instructions."
+CODE_PICK_BYTES = "Select an instruction row first."
+CODE_PATCH_ADDED = "Added patch at {place}."
+PATCH_TITLE = "Patch instruction"
+PATCH_AT = "At {place} ({n} byte(s) selected)"
+PATCH_ORIG = "Original: {text}  [{raw}]"
+PATCH_MODE_ASM = "Assembly"
+PATCH_MODE_HEX = "Hex bytes"
+PATCH_FILL_NOPS = "Fill with NOPs"
+PATCH_INVERT_BRANCH = "Invert branch"
+PATCH_FORCE_JUMP = "Force jump"
+PATCH_TEST_LIVE = "Test live"
+PATCH_RESTORE_LIVE = "Restore live"
+PATCH_KEEP_CHEAT = "Keep as cheat"
+PATCH_SAVE_ENTRY = "Save patch"
+PATCH_TOO_BIG = "Too many bytes ({used} > {avail}). Select more instructions or use a cave."
+PATCH_PREVIEW_OK = "Preview ({n} byte(s), {pad} NOP pad): {text}"
+PATCH_LIVE_ON = "Live test written to {place}. Restore before closing to leave the game clean."
+PATCH_LIVE_OFF = "Restored original bytes at {place}."
+PATCH_LIVE_OVERLAP = "Another active cheat touches {place}. Turn it off before live-testing."
+ADD_PATCH_BTN = "Add patch..."
+PATCH_PROMPT = "Where to patch (e.g. eboot.bin+0x1234):"
+PATCH_ENTRY_TITLE = "{kind} at {place}"
+PATCH_ENTRY_ORIGINAL = "Original"
+PATCH_ENTRY_PATCHED = "Patched"
+PATCH_ENTRY_EDIT = "Edit patch..."
+PATCH_ENTRY_COPY = "Copy patch"
+
+# -- Write journal and undo ---------------------------------------------------------------------
+JOURNAL_BTN = "Patch log"
+JOURNAL_BTN_COUNT = "Patch log ({n})"
+UNDO_BTN = "Undo last write"
+UNDO_DONE = "Undid {source} at {place}."
+UNDO_EMPTY = "Nothing to undo."
+JOURNAL_TITLE = "Write log"
+JOURNAL_EMPTY = "No memory writes recorded in this session."
+JOURNAL_UNDO_ONE = "Undo selected"
+JOURNAL_UNDO_ALL = "Undo all active"
+JOURNAL_COPY = "Copy log"
+JOURNAL_RESTORED_ALL = "Undid {n} active write(s)."
+JOURNAL_CONFLICT_TITLE = "Memory changed since this write"
+JOURNAL_CONFLICT_ASK = "{reason}\n\nOverwrite with the old bytes anyway?"
+
+# -- Filters (PR-4 R2) --------------------------------------------------------------------------
+FILTER_PLACEHOLDER = "[r12+0x8] == 0x40048, r12 == 0x20000100, or r12 in 0x20000100, 0x20000800"
+FILTER_TIP = (
+    "Optional hit filter. Examples: [r12+0x8] == 0x40048 · qword [r12] == 0x405100 · "
+    "rcx > 0 · in 0x400100, 0x400200"
+)
+SAMPLER_FILTER_PLACEHOLDER = "[r12+0x8] == 0x40048 or qword [r12] == 0x405100"
+FILTER_COUNT = "{n} non-matching hit(s) filtered out"
+
+# -- Kernel log viewer (PR-13 R2) ---------------------------------------------------------------
+KLOG_BTN = "Kernel log"
+KLOG_TITLE = "Kernel log (port 3232)"
+KLOG_FAULTS_ONLY = "Faults / crashes only"
+KLOG_CONNECT = "Connect"
+KLOG_DISCONNECT = "Disconnect"
+KLOG_FAULTS_BADGE = "{total} line(s) · {faults} fault(s)"
+KLOG_CONNECTING = "Connecting to {host}:{port}..."
+
+# -- Interactive Debugger (PR-11 R3) ------------------------------------------------------------
+DEBUG_BTN = "Debugger"
+DEBUG_TITLE = "Debugger"
+DEBUG_ATTACH = "Attach"
+DEBUG_DETACH = "Detach"
+DEBUG_HALT = "Halt"
+DEBUG_CONTINUE = "Continue"
+DEBUG_STEP_IN = "Step in"
+DEBUG_STEP_OVER = "Step over"
+DEBUG_STEP_OUT = "Step out"
+DEBUG_RUN_TO = "Run to..."
+DEBUG_RUN_TO_PROMPT = "Run until address (e.g. eboot.bin+0x1234):"
+DEBUG_ADD_BP_PROMPT = "Breakpoint address (e.g. eboot.bin+0x1234):"
+DEBUG_ADD_WATCH_PROMPT = "Watch address (e.g. 0x20000100 or eboot.bin+0x1234):"
+DEBUG_FREEZER_PAUSED = "Paused: freezer writes and scans are held while stopped."
+DEBUG_ATTACHED = "Attached (running)."
+DEBUG_DETACHED = "Detached."
+DEBUG_STOPPED_AT = "Stopped at {place} (thread {thread}, signal {signal}). {paused}"
+DEBUG_BP_AT = "At {place} ({n} instruction(s))"
+DEBUG_MENU_HERE = "Debug / Breakpoint here..."

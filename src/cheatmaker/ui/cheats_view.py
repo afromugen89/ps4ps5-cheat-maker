@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from cheatmaker import formats
+from cheatmaker.console.client import WatchKind
 from cheatmaker.core import anchor_hook as ah
 from cheatmaker.core import builder as bd
 from cheatmaker.core import carry as cr
@@ -34,9 +36,9 @@ from cheatmaker.core.pro import compile as pro_compile
 from cheatmaker.core.pro.asm_text import FREEZE_REFUSED
 from cheatmaker.core.pro.compile import SiteChanged
 from cheatmaker.core.pro.sites import Overlap
-from cheatmaker.core.values import parse_number
+from cheatmaker.core.values import ValueType, parse_number
 from cheatmaker.errors import CheatMakerError, ConsoleBusy, ProjectFileError
-from cheatmaker.ui import hints
+from cheatmaker.ui import copying, hints
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.find_again import FindAgain, LearnDialog
 from cheatmaker.ui.find_wizard import fmt_value
@@ -104,6 +106,12 @@ class CheatsView(QWidget):
         self.open_lock: Callable[[Cheat], None] = lambda c: None
         self.open_build: Callable[..., None] = lambda **kw: None
         self.open_save: Callable[[], None] = lambda: None
+        self.open_in_pro: Callable[[Cheat], None] = lambda c: None
+        self.send_to_pro_address: Callable[[list[tuple[int, ValueType, str, str]]], None] = (
+            lambda items: None
+        )
+        self.watch_in_pro: Callable[[int, int, WatchKind], None] = lambda a, s, k: None
+        self.show_in_pro_code: Callable[[int], None] = lambda addr: None
         self.finder = FindAgain(ctl)
         self._pro_writer = pro_compile.ProWriter(ctl.session, warn=ctl.message.emit)
         self.open_learn: Callable[[Cheat], None] = lambda c: LearnDialog(
@@ -144,6 +152,7 @@ class CheatsView(QWidget):
         self.bring_btn.setVisible(False)  # Advanced only (spec-game-update AC-U1)
         self.open_btn = QPushButton("Open cheat file...")
         self.save_btn = QPushButton("Save...")
+        self.pro_btn = QPushButton(hints.OPEN_IN_PRO_CHEAT)
         self.update_btn = QPushButton("Update for this version")
         self.update_btn.setToolTip(
             "Find these cheats in the game version you're running and move them there"
@@ -160,6 +169,7 @@ class CheatsView(QWidget):
             self.build_btn,
             self.learn_btn,
             self.again_btn,
+            self.pro_btn,
             self.open_btn,
             self.save_btn,
         ):
@@ -190,10 +200,13 @@ class CheatsView(QWidget):
         self.again_btn.clicked.connect(
             lambda: self.finder.start(use_hook=not self.skip_hook.isChecked())
         )
+        self.pro_btn.clicked.connect(lambda: self._with_selected(self.open_in_pro))
         self.open_btn.clicked.connect(self.do_open)
         self.save_btn.clicked.connect(lambda: self.open_save())
         self.update_btn.clicked.connect(self.do_update)
         self.finder.carrying_changed.connect(lambda _on: self._update_buttons())
+        copying.install_copy_shortcut(self.table, self.copy_selected)
+        copying.bind_context_menu(self.table, self._build_menu)
         ctl.cheats_changed.connect(self.fill)
         ctl.cheats_changed.connect(self._maybe_learn)
         ctl.game_changed.connect(lambda _g: self._check_version())
@@ -218,6 +231,54 @@ class CheatsView(QWidget):
         c = self.selected()
         if c is not None:
             fn(c)
+
+    def copy_selected(self) -> None:
+        picked = self.selected_all()
+        if not picked:
+            return
+        lines = []
+        for c in picked:
+            val = "" if c.value is None else fmt_value(c.value)
+            lines.append("\t".join(p for p in (c.name, val, details(c)) if p))
+        if copying.copy_text("\n".join(lines)):
+            self.ctl.message.emit("Copied cheat details.")
+
+    def _value_location_item(self, c: Cheat) -> tuple[int, ValueType, str, str] | None:
+        if c.value_type is None or not c.locations:
+            return None
+        loc = c.locations[0]
+        if loc.kind is not LocationKind.SESSION_ADDRESS or loc.anchor is not None:
+            return None
+        return (loc.offset, c.value_type, c.name, c.hint)
+
+    def _code_address(self, c: Cheat) -> int | None:
+        game = self.ctl.session.game
+        if game is None or not self.ctl.session.connected:
+            return None
+        for loc in c.locations:
+            if loc.kind is LocationKind.CODE_PATCH and loc.anchor is None:
+                return game.module_base + loc.offset
+        return None
+
+    def _build_menu(self, menu: QMenu) -> None:
+        c = self.selected()
+        picked = self.selected_all()
+        if not picked:
+            return
+        menu.addAction(hints.COPY_SELECTED, self.copy_selected)
+        if c is not None:
+            menu.addSeparator()
+            menu.addAction(hints.OPEN_IN_PRO_CHEAT, lambda: self.open_in_pro(c))
+            val_item = self._value_location_item(c)
+            if val_item is not None:
+                menu.addAction(hints.OPEN_IN_PRO_ADDR, lambda: self.send_to_pro_address([val_item]))
+                menu.addAction(
+                    hints.OPEN_IN_PRO_WATCH,
+                    lambda: self.watch_in_pro(val_item[0], val_item[1].size, "write"),
+                )
+            code_addr = self._code_address(c)
+            if code_addr is not None:
+                menu.addAction(hints.OPEN_IN_PRO_CODE, lambda: self.show_in_pro_code(code_addr))
 
     def fill(self) -> None:
         self._filling = True
@@ -284,6 +345,7 @@ class CheatsView(QWidget):
             hints.BUILD_PICK_SINGLE if c is not None and not single else hints.BUILD_BUTTON_TIP
         )
         self.learn_btn.setEnabled(up and not carrying and self._can_learn(c, located))
+        self.pro_btn.setEnabled(c is not None)
         p = self.ctl.project
         self.again_btn.setEnabled(up and not carrying and p is not None and bool(p.objects))
         self.bring_btn.setEnabled(up and not carrying)

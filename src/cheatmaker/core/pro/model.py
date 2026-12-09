@@ -168,12 +168,14 @@ def _list(v: object, what: str) -> list:
 
 @dataclass
 class Variable:
-    """A read-only constant placed at the end of the cave (R1), named in the source."""
+    """A variable placed in the cave (const) or a writable data slot (``writable=True``)."""
 
     name: str
     vtype: ValueType
     value: float | int
     comment: str = ""
+    writable: bool = False
+    slot: int | None = None
 
     def __post_init__(self) -> None:
         if not _NAME.match(self.name):
@@ -192,6 +194,11 @@ class Variable:
             and not self.value.is_integer()
         ):
             raise ValueError(f"variable {self.name}: {self.vtype.label} needs a whole number")
+        if self.slot is not None:
+            if not self.writable:
+                raise ValueError(f"variable {self.name}: only writable variables hold a data slot")
+            if isinstance(self.slot, bool) or not 0 <= self.slot < MAX_OFFSET:
+                raise ValueError(f"variable {self.name}: invalid data slot offset")
         try:
             self.encoded()  # raises ValueError when the value doesn't fit the type
         except OverflowError:  # e.g. 1e39 as a 4-byte decimal, or a 400-digit whole number
@@ -200,17 +207,22 @@ class Variable:
             ) from None
 
     def encoded(self) -> bytes:
-        """The value's bytes as placed in the cave."""
+        """The value's bytes as placed in the cave or data slot."""
         v = float(self.value) if self.vtype.is_float else int(self.value)
         return self.vtype.encode(v)
 
     def to_json(self) -> dict:
-        return {
+        d: dict = {
             "name": self.name,
             "type": self.vtype.name.lower(),
             "value": self.value,
             "comment": self.comment,
         }
+        if self.writable:
+            d["writable"] = True
+            if self.slot is not None:
+                d["slot"] = _hex(self.slot)
+        return d
 
     @classmethod
     def from_json(cls, d: object) -> Variable:
@@ -219,7 +231,16 @@ class Variable:
             vtype = ValueType[_text(d, "type").upper()]
         except KeyError:
             raise ValueError(f"unknown variable type {d.get('type')!r}") from None
-        return cls(_text(d, "name"), vtype, d["value"], _text(d, "comment", ""))
+        raw_slot = d.get("slot")
+        slot = None if raw_slot is None else _offset(raw_slot, "a variable slot")
+        return cls(
+            _text(d, "name"),
+            vtype,
+            d["value"],
+            _text(d, "comment", ""),
+            writable=d.get("writable", False) is True,
+            slot=slot,
+        )
 
 
 @dataclass

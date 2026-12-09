@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -30,8 +32,12 @@ from PySide6.QtWidgets import (
 )
 
 from cheatmaker.console.client import open_debugger
+from cheatmaker.core.locker import MAX_INSN
+from cheatmaker.core.pro import filters as pf
+from cheatmaker.core.pro import patch
 from cheatmaker.core.pro import watch_session as ws
 from cheatmaker.core.pro.addresses import parse_place, place_text
+from cheatmaker.ui import copying
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.pro import hints
 from cheatmaker.ui.pro.access_panel import AccessPanel
@@ -59,7 +65,9 @@ class WatchTab(ProTab):
         self.clock: Callable[[], float] = time.monotonic  # tests use the debugger's
         self.make_entry: Callable[[str, int], None] = lambda kind, offset: None  # window
         self.show_code: Callable[[int], None] = lambda addr: None  # set by the window
+        self.confirm_unsafe: Callable[[str], bool] = self._confirm_unsafe
         self._cancel: threading.Event | None = None
+        self._active_watch: ws.WatchSession | None = None
         self._guard = JobGuard(ctl, "watch")  # a disconnect detaches first (B1)
         self._seconds = 0.0
         self._game_changed = False  # a new game came while watching: clear at the end
@@ -83,6 +91,10 @@ class WatchTab(ProTab):
         self.target_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.target_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.target_table.setMaximumHeight(140)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(hints.FILTER_PLACEHOLDER)
+        self.filter_edit.setToolTip(hints.FILTER_TIP)
+        self.filter_status = QLabel("")
         self.start_btn = QPushButton("Start")
         self.stop_btn = QPushButton("Stop")
         self.state = QLabel("")
@@ -94,7 +106,7 @@ class WatchTab(ProTab):
             )
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setFont(mono())
         self.table.horizontalHeader().setSectionResizeMode(COL_TEXT, QHeaderView.ResizeMode.Stretch)
         self.code_btn = QPushButton(hints.SHOW_CODE)
@@ -109,6 +121,10 @@ class WatchTab(ProTab):
         add_row.addWidget(self.place, 1)
         for w in (self.size, self.kind, self.add_btn, self.remove_btn):
             add_row.addWidget(w)
+        filt_row = QHBoxLayout()
+        filt_row.addWidget(QLabel("Filter:"))
+        filt_row.addWidget(self.filter_edit, 1)
+        filt_row.addWidget(self.filter_status)
         run_row = QHBoxLayout()
         for w in (self.start_btn, self.stop_btn):
             run_row.addWidget(w)
@@ -121,6 +137,7 @@ class WatchTab(ProTab):
         self.lay.addWidget(self.hint)
         self.lay.addLayout(add_row)
         self.lay.addWidget(self.target_table)
+        self.lay.addLayout(filt_row)
         self.lay.addLayout(run_row)
         self.lay.addWidget(self.table, 1)
         self.lay.addLayout(act_row)
@@ -138,6 +155,8 @@ class WatchTab(ProTab):
         self.access_btn.clicked.connect(self._sample_row)
         self.table.itemSelectionChanged.connect(self._update_buttons)
         self.target_table.itemSelectionChanged.connect(self._update_buttons)
+        copying.install_copy_shortcut(self.table, self.copy_selected)
+        copying.bind_context_menu(self.table, self._build_menu)
         self._update_buttons()
 
     # -- the watch list ---------------------------------------------------------------------
@@ -206,6 +225,7 @@ class WatchTab(ProTab):
         settings = self.ctl.settings
         try:
             game = session.require_game()
+            filt = pf.parse_filter(self.filter_edit.text(), game)
             dbg = open_debugger(session.require_client(), game.pid)
         except Exception as exc:
             self.msgs.fail(exc, "pro_watch")
@@ -218,6 +238,7 @@ class WatchTab(ProTab):
         self._seconds = float(settings.pro_watch_seconds)
         self.rows = []
         self._fill_rows()
+        self.filter_status.setText("")
         self.state.setText(hints.WATCH_STARTING)
         watch = ws.WatchSession(
             dbg,
@@ -227,7 +248,9 @@ class WatchTab(ProTab):
             max_hits=settings.pro_watch_hits,
             clock=self.clock,
             on_update=lambda rows, hits, t: self._update.emit((rows, hits, t)),
+            filt=filt,
         )
+        self._active_watch = watch
 
         def work() -> ws.WatchResult:
             with session.claim_debugger(hints.WATCH_OWNER):
@@ -248,12 +271,18 @@ class WatchTab(ProTab):
         self._fill_rows()
         left = max(0, round(self._seconds - elapsed))
         self.state.setText(hints.WATCH_RUNNING.format(hits=hits, left=left))
+        if self._active_watch is not None and self._active_watch.filtered_out:
+            self.filter_status.setText(hints.FILTER_COUNT.format(n=self._active_watch.filtered_out))
 
     def _ended(self, result: ws.WatchResult) -> None:
         self._cancel = None
+        self._active_watch = None
         self._guard.finish()
         self.rows = result.rows
         self._fill_rows()
+        self.filter_status.setText(
+            hints.FILTER_COUNT.format(n=result.filtered_out) if result.filtered_out else ""
+        )
         text = hints.WATCH_ENDED[result.ended].format(hits=result.hits, reason=result.message)
         self.state.setText(text)
         self.msgs.say(text)
@@ -273,6 +302,7 @@ class WatchTab(ProTab):
 
     def _failed(self, exc: BaseException) -> None:
         self._cancel = None
+        self._active_watch = None
         self._guard.finish()
         self._forget_old_game()
         self.state.setText("")
@@ -299,10 +329,24 @@ class WatchTab(ProTab):
                 self.table.setItem(k, col, QTableWidgetItem(text))
         self._update_buttons()
 
+    def selected_rows(self) -> list[ws.InstructionRow]:
+        picked = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+        return [self.rows[k] for k in picked if k < len(self.rows)]
+
     def selected_row(self) -> ws.InstructionRow | None:
         k = self.table.currentRow()
         picked = self.table.selectionModel().selectedRows()
         return self.rows[k] if picked and 0 <= k < len(self.rows) else None
+
+    def _confirm_unsafe(self, detail: str) -> bool:
+        ans = QMessageBox.question(
+            self,
+            hints.UNSAFE_NOP_TITLE,
+            detail,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
 
     def _show_code(self) -> None:
         row = self.selected_row()
@@ -326,7 +370,91 @@ class WatchTab(ProTab):
         if game is None or not game.module_base <= row.address < game.module_end:
             self.msgs.say(hints.WATCH_NOT_MODULE)
             return
+        if kind == "nop":
+            report = self._nop_safety(row.address)
+            if report is not None and report.level != "safe":
+                msg = hints.UNSAFE_NOP_BODY.format(
+                    detail=report.detail, question=hints.UNSAFE_NOP_ADD
+                )
+                if not self.confirm_unsafe(msg):
+                    return
         self.make_entry(kind, row.address - game.module_base)
+
+    def _nop_safety(self, address: int) -> patch.SafetyReport | None:
+        try:
+            import iced_x86 as ix
+
+            read = patch.session_reader(self.ctl.session)
+            raw = read(address, MAX_INSN)
+            insn = ix.Decoder(64, raw, ip=address).decode()
+            if insn.code == ix.Code.INVALID or insn.len <= 0:
+                return None
+            return patch.assess_nop(raw[: insn.len], address, read=read)
+        except Exception:
+            return None
+
+    def copy_selected(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        game = self.game
+        text = copying.format_disassembly([(place_text(r.address, game), "", r.text) for r in rows])
+        if copying.copy_text(text):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def copy_instructions(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        text = copying.format_instructions([r.text for r in rows])
+        if copying.copy_text(text):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def copy_addresses(self) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        text = "\n".join(place_text(r.address, self.game) for r in rows)
+        if copying.copy_text(text):
+            msg = hints.COPIED if len(rows) == 1 else hints.COPIED_LINES.format(n=len(rows))
+            self.msgs.say(msg)
+
+    def copy_registers(self) -> None:
+        row = self.selected_row()
+        if row is None:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        items = [(name, row.last.regs[name]) for name in ws.REG_ORDER if name in row.last.regs]
+        if not items:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        header = f"{place_text(row.address, self.game)}  {row.text}"
+        block = header + "\n" + copying.format_registers_block(items)
+        if copying.copy_text(block):
+            self.msgs.say(hints.COPIED)
+
+    def _build_menu(self, menu: QMenu) -> None:
+        rows = self.selected_rows()
+        if not rows:
+            return
+        one = len(rows) == 1
+        menu.addAction(hints.COPY_DISASSEMBLY, self.copy_selected)
+        menu.addAction(hints.COPY_INSTRUCTIONS, self.copy_instructions)
+        menu.addAction(hints.COPY_ADDRESS if one else hints.COPY_ADDRESSES, self.copy_addresses)
+        reg = menu.addAction(hints.COPY_REGISTERS, self.copy_registers)
+        reg.setEnabled(one and self.selected_row() is not None)
+        menu.addSeparator()
+        act_code = menu.addAction(hints.SHOW_CODE, self._show_code)
+        act_cave = menu.addAction("Make cave entry here", lambda: self._make("cave"))
+        act_nop = menu.addAction("Make NOP entry here", lambda: self._make("nop"))
+        act_acc = menu.addAction(hints.ACCESS_BUTTON, self._sample_row)
+        for act in (act_code, act_cave, act_nop, act_acc):
+            act.setEnabled(one)
 
     def _update_buttons(self) -> None:
         idle = not self.watching
@@ -334,6 +462,7 @@ class WatchTab(ProTab):
         self.remove_btn.setEnabled(idle and bool(self.target_table.selectionModel().selectedRows()))
         self.start_btn.setEnabled(idle and self.running and bool(self.targets))
         self.stop_btn.setEnabled(not idle)
+        self.filter_edit.setEnabled(idle)
         picked = self.selected_row() is not None
         for b in (self.code_btn, self.cave_btn, self.nop_btn, self.access_btn):
             b.setEnabled(picked)

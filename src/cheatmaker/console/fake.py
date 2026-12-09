@@ -14,6 +14,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from cheatmaker.console.client import (
     DEBUG_SLOTS,
@@ -24,6 +25,7 @@ from cheatmaker.console.client import (
     ProgressFn,
     ScanHit,
     StopEvent,
+    ThreadInfo,
     WatchHit,
     WatchKind,
     WatchUntil,
@@ -37,6 +39,7 @@ from cheatmaker.console.local_scan import (
     restrict,
     way_parts,
 )
+from cheatmaker.console.ps5debug_ng import _GP_ORDER, _TAIL_ORDER
 from cheatmaker.core.values import Compare, Scale, ValueType, part_value
 from cheatmaker.errors import (
     ConnectionLost,
@@ -81,29 +84,26 @@ class FakeClock:
 
 @dataclass
 class FakeStop:
-    """A scripted stop: watch ``slot`` fired with ``hit`` (``dr6`` defaults to that
-    slot's bit; give another to test DR6 decoding)."""
+    """A scripted stop: watch ``slot`` or breakpoint ``slot`` fired with ``hit``, or
+    an interactive ``stop`` signal."""
 
     slot: int
     hit: WatchHit
     dr6: int | None = None
-    signal: int = 5  # SIGTRAP: a watch fired (any other signal ends the session)
+    signal: int = 5  # SIGTRAP: a watch/bp fired; 17=SIGSTOP (BSD)
     lwpid: int = 100
     thread: str = "main"
+    fpu: bytes = field(default=b"", repr=False)
+    kind: Literal["watch", "bp", "stop"] = "watch"
 
 
 class FakeDebugger:
     """A stand-in ``DebugSession`` (architecture-pro "FakeConsole extensions").
 
-    Scripted stops come in ``stops`` order; a stop is only delivered while its slot is
-    set. Every call is recorded in ``calls``. Failure modes: ``port_in_use``,
-    ``back_channel=False`` (the firewall, AC-1.3), ``never_reply`` (the attach answer
-    never comes: firewall, detached on a fresh connection), ``dial_before_reply`` (NG
-    dials back before answering: works, as the real session accepts first),
-    ``already_debugged_once``, ``game_exits_after=n`` stops (AC-1.2), ``lost_after=n``
-    stops (a failed keep-alive: the wire is dead, so detach sends nothing on it).
-    Waiting moves ``clock`` instead of sleeping: ``gap`` per stop, ``timeout`` when
-    none is left."""
+    Scripted stops come in ``stops`` order; a watch stop is delivered while its watch
+    slot is set, a bp stop while its breakpoint slot is set, and a halt/stop when
+    ``allow_stop=True``.
+    """
 
     def __init__(self, console: FakeConsole) -> None:
         self.console = console
@@ -112,6 +112,11 @@ class FakeDebugger:
         self.stops: list[FakeStop] = []
         self.calls: list[tuple] = []
         self.slots: dict[int, tuple[int, int, str]] = {}
+        self.breakpoints: dict[int, int] = {}
+        self.thread_list: list[ThreadInfo] = [ThreadInfo(100, 700, "main")]
+        self.thread_regs: dict[int, dict[str, int]] = {}
+        self.suspended_threads: set[int] = set()
+        self.step_stops: list[FakeStop] = []
         self.clock = FakeClock()
         self.gap = 0.05
         self.port_in_use = False
@@ -161,6 +166,21 @@ class FakeDebugger:
         if self.state == "lost":
             raise DebuggerLost("The debugger's connection stopped answering.")
 
+    def _default_regs(self, lwpid: int) -> dict[str, int]:
+        base = dict.fromkeys((*_GP_ORDER, *_TAIL_ORDER), 0)
+        if lwpid in self.thread_regs:
+            base.update(self.thread_regs[lwpid])
+        else:
+            proc = self.console._procs.get(self.pid or -1)
+            if proc is not None and proc.regions:
+                code = next((r.map.start for r in proc.regions if r.map.executable), 0)
+                stack = next(
+                    (r.map.start + len(r.data) // 2 for r in proc.regions if r.map.writable), 0
+                )
+                base["rip"] = code
+                base["rsp"] = stack
+        return base
+
     def set_watch(self, slot: int, addr: int, size: int, kind: str) -> None:
         from cheatmaker.console.debugger import watch_body  # validates like the real one
 
@@ -174,7 +194,77 @@ class FakeDebugger:
         self.calls.append(("clear", slot))
         self.slots.pop(slot, None)
 
-    def next_stop(self, timeout: float) -> StopEvent | None:
+    def set_breakpoint(self, slot: int, addr: int) -> None:
+        from cheatmaker.console.debugger import breakpoint_body
+
+        breakpoint_body(slot, addr, True)
+        self._live()
+        self.calls.append(("set_bp", slot, addr))
+        self.breakpoints[slot] = addr
+
+    def clear_breakpoint(self, slot: int) -> None:
+        from cheatmaker.console.debugger import breakpoint_body
+
+        breakpoint_body(slot, 0, False)
+        self._live()
+        self.calls.append(("clear_bp", slot))
+        self.breakpoints.pop(slot, None)
+
+    def halt(self) -> None:
+        self._live()
+        self.calls.append(("halt",))
+        if not any(st.kind == "stop" for st in self.stops):
+            tid = self.thread_list[0].lwpid if self.thread_list else 100
+            tname = self.thread_list[0].name if self.thread_list else "main"
+            regs = self._default_regs(tid)
+            self.stops.append(
+                FakeStop(
+                    -1,
+                    WatchHit(regs.get("rip", 0), regs),
+                    dr6=0,
+                    signal=17,
+                    lwpid=tid,
+                    thread=tname,
+                    kind="stop",
+                )
+            )
+
+    def step(self, lwpid: int | None = None) -> None:
+        self._live()
+        self.calls.append(("step", lwpid))
+        self.state = "running"
+        if self.step_stops:
+            self.stops.append(self.step_stops.pop(0))
+
+    def threads(self) -> list[ThreadInfo]:
+        self._live()
+        self.calls.append(("threads",))
+        return list(self.thread_list)
+
+    def suspend_thread(self, lwpid: int) -> None:
+        self._live()
+        self.calls.append(("suspend_thread", lwpid))
+        self.suspended_threads.add(lwpid)
+
+    def resume_thread(self, lwpid: int) -> None:
+        self._live()
+        self.calls.append(("resume_thread", lwpid))
+        self.suspended_threads.discard(lwpid)
+
+    def get_regs(self, lwpid: int) -> dict[str, int]:
+        self._live()
+        self.calls.append(("get_regs", lwpid))
+        return self._default_regs(lwpid)
+
+    def set_regs(self, lwpid: int, regs: dict[str, int], *, base: bytes | None = None) -> None:
+        del base
+        self._live()
+        merged = self._default_regs(lwpid)
+        merged.update({k.lower(): v for k, v in regs.items()})
+        self.thread_regs[lwpid] = merged
+        self.calls.append(("set_regs", lwpid, dict(regs)))
+
+    def next_stop(self, timeout: float, *, allow_stop: bool = False) -> StopEvent | None:
         self._live()
         if self.game_exits_after is not None and self.served >= self.game_exits_after:
             self.state = "lost"
@@ -182,14 +272,23 @@ class FakeDebugger:
         if self.lost_after is not None and self.served >= self.lost_after:
             self.state, self.dead = "lost", True
             raise DebuggerLost("The debugger's connection stopped answering.")
-        k = next((k for k, st in enumerate(self.stops) if st.slot in self.slots), None)
+
+        def runnable(st: FakeStop) -> bool:
+            if st.kind == "watch":
+                return st.slot in self.slots
+            if st.kind == "bp":
+                return st.slot in self.breakpoints
+            return allow_stop
+
+        k = next((k for k, st in enumerate(self.stops) if runnable(st)), None)
         if k is None:
             self.clock.advance(timeout)
             return None
         st = self.stops.pop(k)
         self.served += 1
         self.clock.advance(min(self.gap, timeout))
-        if st.signal not in (5, 0):  # as DebugSession: only SIGTRAP is a hit
+        allowed = (0, 5, 17, 19) if allow_stop else (0, 5)
+        if st.signal not in allowed:  # as DebugSession
             self.state = "lost"
             why = (
                 "The game closed while the debugger was attached."
@@ -198,8 +297,12 @@ class FakeDebugger:
             )
             raise DebuggerLost(why)
         self.state = "stopped"
-        dr6 = 1 << st.slot if st.dr6 is None else st.dr6
-        return StopEvent(st.lwpid, st.thread, st.hit, dr6=dr6, signal=st.signal)
+        dr6 = (1 << st.slot if st.kind == "watch" else 0) if st.dr6 is None else st.dr6
+        merged = self._default_regs(st.lwpid)
+        merged.update({k.lower(): v for k, v in st.hit.regs.items()})
+        merged["rip"] = st.hit.rip
+        self.thread_regs[st.lwpid] = merged
+        return StopEvent(st.lwpid, st.thread, st.hit, fpu=st.fpu, dr6=dr6, signal=st.signal)
 
     def resume(self) -> None:
         self._live()
@@ -212,8 +315,10 @@ class FakeDebugger:
         if self.dead:  # as DebugSession: nothing on a dead wire, DETACH on a fresh one
             self.calls.append(("fresh_detach",))
         else:
+            self.calls += [("clear_bp", k) for k in list(self.breakpoints)]
             self.calls += [("clear", k) for k in range(DEBUG_SLOTS)]
             self.calls.append(("detach",))
+        self.breakpoints.clear()
         self.slots.clear()
         self.state = "detached"
 

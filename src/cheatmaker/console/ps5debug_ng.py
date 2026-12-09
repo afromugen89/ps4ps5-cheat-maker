@@ -169,8 +169,19 @@ class Cmd(IntEnum):
     TURBOSCAN_CANCEL = 0xBDAACC17
     DEBUG_ATTACH = 0xBDBB0001
     DEBUG_DETACH = 0xBDBB0002
+    DEBUG_SET_BREAKPOINT = 0xBDBB0003
     DEBUG_SET_WATCHPOINT = 0xBDBB0004
+    DEBUG_GET_THREAD_LIST = 0xBDBB0005
+    DEBUG_SUSPEND_THREAD = 0xBDBB0006
+    DEBUG_RESUME_THREAD = 0xBDBB0007
+    DEBUG_GETREGS = 0xBDBB0008
+    DEBUG_SETREGS = 0xBDBB0009
+    DEBUG_GETDBREGS = 0xBDBB000C
+    DEBUG_SETDBREGS = 0xBDBB000D
     DEBUG_CONTINUE = 0xBDBB0010
+    DEBUG_THREAD_INFO = 0xBDBB0011
+    DEBUG_STEP = 0xBDBB0012
+    DEBUG_STEP_THREAD = 0xBDBB0013
     CONSOLE_FOREGROUND_APP = 0xBDDD0006
 
 
@@ -213,6 +224,7 @@ _DR7_RDWR = 3
 _DR7_EXEC = 0
 _DR7_KIND = {"write": _DR7_WRITE, "access": _DR7_RDWR, "execute": _DR7_EXEC}
 MAX_WATCH_HITS = 16
+FXSAVE_XMM_OFFSET = 0xA0
 
 
 def parse_struct_reg(blob: bytes) -> dict[str, int]:
@@ -226,6 +238,32 @@ def parse_struct_reg(blob: bytes) -> dict[str, int]:
     gp = struct.unpack_from("<15Q", blob, 0)
     tail = struct.unpack_from("<5Q", blob, 136)
     return dict(zip(_GP_ORDER, gp, strict=True)) | dict(zip(_TAIL_ORDER, tail, strict=True))
+
+
+def pack_struct_reg(regs: dict[str, int], base: bytes | None = None) -> bytes:
+    """Pack a register dict into a 176-byte FreeBSD ``struct reg``, keeping middle
+    fields (trapno/segment selectors/err) from ``base`` when given."""
+    buf = bytearray(REG64_SIZE) if base is None else bytearray(base[:REG64_SIZE])
+    if len(buf) < REG64_SIZE:
+        buf.extend(bytes(REG64_SIZE - len(buf)))
+    cur = parse_struct_reg(bytes(buf))
+    cur.update({k.lower(): v for k, v in regs.items()})
+    struct.pack_into("<15Q", buf, 0, *(cur[name] & 0xFFFF_FFFF_FFFF_FFFF for name in _GP_ORDER))
+    struct.pack_into("<5Q", buf, 136, *(cur[name] & 0xFFFF_FFFF_FFFF_FFFF for name in _TAIL_ORDER))
+    return bytes(buf)
+
+
+def parse_xmm(fpu: bytes) -> dict[str, bytes]:
+    """Extract XMM0-XMM15 (16-byte little-endian vectors) from a FreeBSD ``savefpu`` blob."""
+    out: dict[str, bytes] = {}
+    if len(fpu) < FXSAVE_XMM_OFFSET + 16:
+        return out
+    for i in range(16):
+        start = FXSAVE_XMM_OFFSET + i * 16
+        if start + 16 > len(fpu):
+            break
+        out[f"xmm{i}"] = bytes(fpu[start : start + 16])
+    return out
 
 
 def listen_options(sock: socket.socket, nt: bool | None = None) -> None:

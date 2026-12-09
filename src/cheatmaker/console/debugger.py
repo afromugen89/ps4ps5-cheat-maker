@@ -45,8 +45,17 @@ import struct
 import threading
 import time
 from collections.abc import Callable
+from typing import TypeVar
 
-from cheatmaker.console.client import DEBUG_SLOTS, DebugState, StopEvent, WatchHit, WatchKind
+from cheatmaker.console.client import (
+    DEBUG_SLOTS,
+    MAX_BREAKPOINTS,
+    DebugState,
+    StopEvent,
+    ThreadInfo,
+    WatchHit,
+    WatchKind,
+)
 from cheatmaker.console.ps5debug_ng import (
     _DR7_KIND,
     _DR7_LEN,
@@ -60,6 +69,7 @@ from cheatmaker.console.ps5debug_ng import (
     Status,
     _Wire,
     listen_options,
+    pack_struct_reg,
     parse_struct_reg,
 )
 from cheatmaker.errors import (
@@ -73,6 +83,7 @@ from cheatmaker.errors import (
 )
 
 log = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 ATTACH_DEADLINE = 10.0
 """Seconds from the start of ``attach`` until both the attach reply and the PS5's dial
@@ -92,6 +103,10 @@ DBREGS_OFFSET = 0x420
 DR6_INDEX = 6
 SIGTRAP = 5
 SIGKILL = 9
+SIGSTOP_BSD = 17
+SIGSTOP_LINUX = 19
+INTERACTIVE_SIGNALS = frozenset({0, SIGTRAP, SIGSTOP_BSD, SIGSTOP_LINUX})
+THREAD_INFO_SIZE = 40
 STOPPED_STATUS = 0x7F
 """A wait status whose low byte is 0x7F is "stopped"; the signal is the next byte."""
 
@@ -155,6 +170,15 @@ def watch_body(slot: int, addr: int, size: int, kind: WatchKind) -> bytes:
     return struct.pack("<IIIIQ", slot, 1, _DR7_LEN[size], _DR7_KIND[kind], addr)
 
 
+def breakpoint_body(slot: int, addr: int, enabled: bool = True) -> bytes:
+    """``DEBUG_SET_BREAKPOINT``'s 16-byte body (index, enabled, address)."""
+    if not 0 <= slot < MAX_BREAKPOINTS:
+        raise ValueError(f"breakpoint slot {slot} isn't 0-{MAX_BREAKPOINTS - 1}")
+    if enabled and addr < 0:
+        raise ValueError("breakpoint address can't be negative")
+    return struct.pack("<IIQ", slot, 1 if enabled else 0, addr if enabled else 0)
+
+
 def _clear_body(slot: int) -> bytes:
     return struct.pack("<IIIIQ", slot, 0, 0, 0, 0)
 
@@ -201,6 +225,7 @@ class DebugSession:
         self._lost_why = KEEPALIVE_LOST
         self._stops_seen = 0  # stops this session (the first STOP_LOG_INFO at INFO)
         self.slots: dict[int, tuple[int, int, WatchKind]] = {}
+        self.breakpoints: dict[int, int] = {}
 
     # -- context manager: detach in finally ------------------------------------------
     def __enter__(self) -> DebugSession:
@@ -352,11 +377,34 @@ class DebugSession:
                 self._lose(KEEPALIVE_LOST)
                 raise DebuggerLost(f"{KEEPALIVE_LOST} ({exc})") from exc
 
-    def _command(self, cmd: int, body: bytes, what: str) -> None:
+    def _check_live(self) -> _Wire:
         if self.state == "detached":
             raise DebuggerError(NOT_ATTACHED)
         if self.state == "lost":
             raise DebuggerLost(self._lost_why)
+        w = self._w
+        if w is None or self._dead:
+            raise DebuggerError(NOT_ATTACHED)
+        return w
+
+    def _request_reply(
+        self, cmd: int, body: bytes, read_fn: Callable[[_Wire], _T], what: str
+    ) -> _T:
+        w = self._check_live()
+        with self._cmd:
+            try:
+                w.request(cmd, body)
+                status = w.status()
+                if status != Status.SUCCESS:
+                    raise DebuggerError(f"{what}: the PS5 answered {_status_name(status)}")
+                return read_fn(w)
+            except (ConnectionLost, OSError) as exc:
+                self._dead = True
+                self._lose(KEEPALIVE_LOST)
+                raise DebuggerLost(f"{KEEPALIVE_LOST} ({exc})") from exc
+
+    def _command(self, cmd: int, body: bytes, what: str) -> None:
+        self._check_live()
         status = self._request(cmd, body)
         if status != Status.SUCCESS:
             raise DebuggerError(f"{what}: the PS5 answered {_status_name(status)}")
@@ -373,6 +421,86 @@ class DebugSession:
         self._command(Cmd.DEBUG_SET_WATCHPOINT, _clear_body(slot), "clear watch")
         self.slots.pop(slot, None)
 
+    def set_breakpoint(self, slot: int, addr: int) -> None:
+        body = breakpoint_body(slot, addr, True)
+        self._command(Cmd.DEBUG_SET_BREAKPOINT, body, "set breakpoint")
+        self.breakpoints[slot] = addr
+        log.info("action=pro_debug_bp slot=%d addr=%#x", slot, addr)
+
+    def clear_breakpoint(self, slot: int) -> None:
+        body = breakpoint_body(slot, 0, False)
+        self._command(Cmd.DEBUG_SET_BREAKPOINT, body, "clear breakpoint")
+        self.breakpoints.pop(slot, None)
+        log.info("action=pro_debug_bp_clear slot=%d", slot)
+
+    def halt(self) -> None:
+        self._command(Cmd.DEBUG_CONTINUE, struct.pack("<I", 1), "halt")
+        log.info("action=pro_debug_halt pid=%d", self.pid)
+
+    def step(self, lwpid: int | None = None) -> None:
+        if lwpid is None:
+            self._command(Cmd.DEBUG_STEP, b"", "step")
+        else:
+            self._command(Cmd.DEBUG_STEP_THREAD, struct.pack("<I", lwpid), "step thread")
+        with self._count:
+            self._waiting = max(0, self._waiting - 1)
+            if self._waiting == 0 and self.state == "stopped":
+                self.state = "running"
+
+    def threads(self) -> list[ThreadInfo]:
+        def read_list(w: _Wire) -> list[int]:
+            count = w.u32()
+            return list(struct.unpack(f"<{count}I", w.recv(count * 4))) if count else []
+
+        def read_info(w: _Wire) -> tuple[int, int, str]:
+            rec = w.recv(THREAD_INFO_SIZE)
+            tid, prio = struct.unpack_from("<II", rec, 0)
+            name = rec[8:THREAD_INFO_SIZE].split(b"\x00", 1)[0].decode("utf-8", "replace")
+            return tid, prio, name
+
+        lwpids = self._request_reply(Cmd.DEBUG_GET_THREAD_LIST, b"", read_list, "thread list")
+        out: list[ThreadInfo] = []
+        for lwpid in lwpids:
+            try:
+                _tid, prio, name = self._request_reply(
+                    Cmd.DEBUG_THREAD_INFO, struct.pack("<I", lwpid), read_info, "thread info"
+                )
+            except DebuggerError:
+                prio, name = 0, ""
+            out.append(ThreadInfo(lwpid, prio, name))
+        return out
+
+    def suspend_thread(self, lwpid: int) -> None:
+        self._command(Cmd.DEBUG_SUSPEND_THREAD, struct.pack("<I", lwpid), "suspend thread")
+
+    def resume_thread(self, lwpid: int) -> None:
+        self._command(Cmd.DEBUG_RESUME_THREAD, struct.pack("<I", lwpid), "resume thread")
+
+    def get_regs(self, lwpid: int) -> dict[str, int]:
+        blob = self._request_reply(
+            Cmd.DEBUG_GETREGS,
+            struct.pack("<I", lwpid),
+            lambda w: w.recv(REG64_SIZE),
+            "get registers",
+        )
+        return parse_struct_reg(blob)
+
+    def set_regs(self, lwpid: int, regs: dict[str, int], *, base: bytes | None = None) -> None:
+        base_blob = (
+            self._request_reply(
+                Cmd.DEBUG_GETREGS,
+                struct.pack("<I", lwpid),
+                lambda w: w.recv(REG64_SIZE),
+                "get registers",
+            )
+            if base is None
+            else base
+        )
+        blob = pack_struct_reg(regs, base_blob)
+        self._command(
+            Cmd.DEBUG_SETREGS, struct.pack("<II", lwpid, REG64_SIZE) + blob, "set registers"
+        )
+
     def resume(self) -> None:
         self._command(Cmd.DEBUG_CONTINUE, struct.pack("<I", 0), "continue")
         with self._count:
@@ -381,7 +509,7 @@ class DebugSession:
                 self.state = "running"
 
     # -- stops -----------------------------------------------------------------------------
-    def next_stop(self, timeout: float) -> StopEvent | None:
+    def next_stop(self, timeout: float, *, allow_stop: bool = False) -> StopEvent | None:
         if self.state == "detached":
             raise DebuggerError(NOT_ATTACHED)
         try:
@@ -394,7 +522,8 @@ class DebugSession:
         if item.signal == SIGKILL:
             self._lose(GAME_CLOSED)
             raise DebuggerLost(GAME_CLOSED)
-        if item.signal not in (SIGTRAP, 0):
+        allowed = INTERACTIVE_SIGNALS if allow_stop else (SIGTRAP, 0)
+        if item.signal not in allowed:
             why = SIGNAL_STOP.format(signal=item.signal)
             self._lose(why)
             raise DebuggerLost(why)
@@ -483,13 +612,16 @@ class DebugSession:
 
     # -- detach --------------------------------------------------------------------------------
     def detach(self) -> None:
-        """Clear all four slots, ``DEBUG_DETACH``, close the listener. Best effort and
-        safe to repeat: whatever fails is logged, the sockets are always closed."""
+        """Clear active breakpoints and all four watch slots, ``DEBUG_DETACH``, close
+        the listener. Best effort and safe to repeat: whatever fails is logged, the
+        sockets are always closed."""
         if self.state == "detached" and self._w is None:
             return
         self._end.set()
         try:
             if self._attached and not self._dead:
+                for slot in list(self.breakpoints):
+                    self._quiet(Cmd.DEBUG_SET_BREAKPOINT, breakpoint_body(slot, 0, False))
                 for slot in range(DEBUG_SLOTS):
                     self._quiet(Cmd.DEBUG_SET_WATCHPOINT, _clear_body(slot))
         finally:
@@ -549,6 +681,7 @@ class DebugSession:
         self._back = self._listener = self._w = None
         self._threads = []
         self.slots.clear()
+        self.breakpoints.clear()
         self._waiting = 0
         self._dead = False
         self.state = "detached"

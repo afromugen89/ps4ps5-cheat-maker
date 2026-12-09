@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from cheatmaker.console.client import WatchKind
 from cheatmaker.core import builder as bd
 from cheatmaker.core import cave as cv
 from cheatmaker.core import linked as lk
@@ -45,7 +47,7 @@ from cheatmaker.core.cave import Effect
 from cheatmaker.core.cheats import Cheat, LocationKind
 from cheatmaker.core.values import ValueType, parse_number
 from cheatmaker.errors import BuildFailed, ScanCancelled
-from cheatmaker.ui import hints
+from cheatmaker.ui import copying, hints
 from cheatmaker.ui.controller import Controller
 from cheatmaker.ui.messages import report
 
@@ -79,6 +81,8 @@ class MakeItWorkDialog(QDialog):
         parent=None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        open_in_pro_code: Callable[[int], None] | None = None,
+        watch_in_pro: Callable[[int, int, WatchKind], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Make it work: {name}")
@@ -86,6 +90,10 @@ class MakeItWorkDialog(QDialog):
         self.source, self.group, self.on_real_check = source, list(group), on_real_check
         self.pool = pool
         self.sleep, self.clock = sleep, clock
+        self.open_in_pro_code: Callable[[int], None] = open_in_pro_code or (lambda addr: None)
+        self.watch_in_pro: Callable[[int, int, WatchKind], None] = watch_in_pro or (
+            lambda a, s, k: None
+        )
         self.builder: bd.Builder | None = None
         self.result_cheat: Cheat | None = None
         self._cancel: threading.Event | None = None
@@ -120,6 +128,7 @@ class MakeItWorkDialog(QDialog):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
+        self.pro_btn = QPushButton(hints.OPEN_IN_PRO_WATCH)
         self.start_btn = QPushButton("Start")
         self.cancel_btn = QPushButton("Cancel")
         self.show_advanced = QCheckBox(hints.BUILD_ADVANCED)
@@ -135,6 +144,7 @@ class MakeItWorkDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.addWidget(self.show_advanced)
         buttons.addStretch(1)
+        buttons.addWidget(self.pro_btn)
         buttons.addWidget(self.start_btn)
         buttons.addWidget(self.cancel_btn)
         lay = QVBoxLayout(self)
@@ -149,13 +159,41 @@ class MakeItWorkDialog(QDialog):
         self.effects.buttonToggled.connect(lambda _b, _on: self._effect_changed())
         self.show_advanced.toggled.connect(self.advanced.setVisible)
         self.full.textEdited.connect(self._full_typed)
+        self.pro_btn.clicked.connect(self.do_open_in_pro)
         self.start_btn.clicked.connect(self.do_start)
         self.cancel_btn.clicked.connect(self.reject)
+        copying.install_copy_shortcut(self.advanced, self.copy_advanced)
+        copying.bind_context_menu(self.advanced, self._build_advanced_menu)
         self._prefill_full()
         if vtype not in cv.EFFECT_TYPES:
             self.hint.setText(cv.UNSUPPORTED_TYPE)
             self.start_btn.setEnabled(False)
         self._effect_changed()
+
+    def copy_advanced(self) -> None:
+        items = self.advanced.selectedItems() or [
+            self.advanced.item(k) for k in range(self.advanced.count())
+        ]
+        lines = [it.text() for it in items if it is not None]
+        if lines and copying.copy_text("\n".join(lines)):
+            self.ctl.message.emit("Copied builder log.")
+
+    def _build_advanced_menu(self, menu: QMenu) -> None:
+        if self.advanced.count() > 0:
+            menu.addAction(hints.COPY_SELECTED, self.copy_advanced)
+
+    def do_open_in_pro(self) -> None:
+        writer_addr = (
+            self.builder.writers[0].address
+            if self.builder is not None and self.builder.writers
+            else None
+        )
+        addr, size = self.address, self.vtype.size
+        self.reject()
+        if writer_addr is not None:
+            self.open_in_pro_code(writer_addr)
+        else:
+            self.watch_in_pro(addr, size, "write")
 
     # -- state -----------------------------------------------------------------------
     @property

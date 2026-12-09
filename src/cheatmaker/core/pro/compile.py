@@ -22,6 +22,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import iced_x86 as ix
 
@@ -33,6 +34,9 @@ from cheatmaker.core.pro.model import JMP_REL32_SIZE, ProCheat, ProEntry, Variab
 from cheatmaker.core.session import Session
 from cheatmaker.core.values import ValueType
 from cheatmaker.errors import CheatMakerError, LockFailed, ReadFailed, WriteFailed
+
+if TYPE_CHECKING:
+    from cheatmaker.core.pro.journal import WriteJournal
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +76,16 @@ def home(pc: ProCheat) -> ProEntry | None:
     return next((e for e in pc.entries if e.kind == "cave"), None)
 
 
+def const_variables(pc: ProCheat) -> list[Variable]:
+    """Read-only variables stored at the end of the home cave."""
+    return [v for v in pc.variables if not v.writable]
+
+
+def writable_variables(pc: ProCheat) -> list[Variable]:
+    """Read/write variables stored in placed writable data slots."""
+    return [v for v in pc.variables if v.writable]
+
+
 def variable_offsets(variables: Sequence[Variable], code_len: int) -> dict[str, int]:
     """Where each variable sits in its cave's bytes (they end the cave)."""
     total = sum(v.vtype.size for v in variables)
@@ -83,17 +97,17 @@ def variable_offsets(variables: Sequence[Variable], code_len: int) -> dict[str, 
 
 
 def record_layout(pc: ProCheat, entry: ProEntry) -> None:
-    """Remember where the variables went when ``entry`` (just assembled with
-    ``pc.variables`` if it is the home cave) was built."""
+    """Remember where the const variables went when ``entry`` was built."""
     if entry is not home(pc):
         entry.layout = ()
         return
-    offs = variable_offsets(pc.variables, len(entry.cave_bytes))
-    entry.layout = tuple((v.name, v.vtype.name.lower(), offs[v.name]) for v in pc.variables)
+    consts = const_variables(pc)
+    offs = variable_offsets(consts, len(entry.cave_bytes))
+    entry.layout = tuple((v.name, v.vtype.name.lower(), offs[v.name]) for v in consts)
 
 
 def built_variables(pc: ProCheat) -> dict[str, tuple[ValueType, int]]:
-    """Variable name -> (type, offset in the home cave's bytes), as last built."""
+    """Const variable name -> (type, offset in the home cave's bytes), as last built."""
     entry = home(pc)
     if entry is None or not entry.cave_bytes:
         return {}
@@ -101,19 +115,24 @@ def built_variables(pc: ProCheat) -> dict[str, tuple[ValueType, int]]:
 
 
 def layout_current(pc: ProCheat) -> bool:
-    """The variable list is the one the home cave was built with (names and types)."""
+    """True when const variables match the built layout and writable variables are placed."""
     entry = home(pc)
     built = [(n, t) for n, t, _at in entry.layout] if entry is not None else []
-    return built == [(v.name, v.vtype.name.lower()) for v in pc.variables]
+    consts = [(v.name, v.vtype.name.lower()) for v in const_variables(pc)]
+    return built == consts and all(v.slot is not None for v in writable_variables(pc))
 
 
 def variable_addresses(pc: ProCheat) -> dict[str, int]:
-    """Variable name -> module offset, as the home cave was built; empty while it
-    isn't."""
+    """Variable name -> module offset, for built const variables and placed writable ones."""
+    out: dict[str, int] = {}
     entry = home(pc)
-    if entry is None or entry.cave is None:
-        return {}
-    return {name: entry.cave + at for name, (_t, at) in built_variables(pc).items()}
+    if entry is not None and entry.cave is not None:
+        for name, (_t, at) in built_variables(pc).items():
+            out[name] = entry.cave + at
+    for v in writable_variables(pc):
+        if v.slot is not None:
+            out[v.name] = v.slot
+    return out
 
 
 # -- compiling ------------------------------------------------------------------------
@@ -134,7 +153,17 @@ def compile_cheat(pc: ProCheat) -> Cheat:
         raise LockFailed(f"{pc.name}: there is nothing to write")
     if any(e.stale for e in pc.entries):
         return Cheat(name=pc.name, locations=[], template=TEMPLATE, hint=STALE_HINT, pro=pc)
+    for e in pc.entries:
+        if e.kind == "cave" and (e.cave is None or not e.cave_bytes):
+            raise LockFailed(f"{pc.name}: a cave isn't assembled yet")
+    if any(v.slot is None for v in writable_variables(pc)):
+        return Cheat(name=pc.name, locations=[], template=TEMPLATE, hint=STALE_HINT, pro=pc)
     lines: list[Location] = []
+    data_lines: dict[str, int] = {}
+    for v in writable_variables(pc):
+        assert v.slot is not None
+        data_lines[v.name] = len(lines)
+        lines.append(Location(LocationKind.CODE_PATCH, v.slot, v.encoded(), bytes(v.vtype.size)))
     home_line = None
     for entry in pc.entries:
         if entry.kind == "cave":
@@ -145,10 +174,15 @@ def compile_cheat(pc: ProCheat) -> Cheat:
             lines.append(Location(LocationKind.CODE_PATCH, entry.offset, entry.on, entry.off))
     value_type = value_at = None
     built = built_variables(pc)
-    if pc.editable is not None and home_line is not None and pc.editable in built:
-        vtype, at = built[pc.editable]  # where the cave really holds it
-        value_type = vtype
-        value_at = [(home_line, at + i) for i in range(vtype.size)]
+    if pc.editable is not None:
+        if pc.editable in data_lines:
+            var = pc.variable(pc.editable)
+            value_type = var.vtype
+            value_at = [(data_lines[pc.editable], i) for i in range(var.vtype.size)]
+        elif home_line is not None and pc.editable in built:
+            vtype, at = built[pc.editable]  # where the cave really holds it
+            value_type = vtype
+            value_at = [(home_line, at + i) for i in range(vtype.size)]
     return Cheat(
         name=pc.name,
         locations=lines,
@@ -173,8 +207,7 @@ def take_value(cheat: Cheat) -> None:
     """Copy the editable value back into the Pro source when it was changed through the
     ordinary cheat (My cheats' value box, ``Cheat.set_value``)."""
     pc = cheat.pro
-    entry = home(pc) if pc is not None else None
-    if pc is None or pc.editable is None or entry is None or cheat.value is None:
+    if pc is None or pc.editable is None or cheat.value is None:
         return
     var = pc.variable(pc.editable)
     if not layout_current(pc):  # the cave holds another layout: build it first
@@ -187,9 +220,13 @@ def take_value(cheat: Cheat) -> None:
         return
     k = pc.variables.index(var)
     pc.variables[k] = replace(var, value=cheat.value)
-    at = built_variables(pc)[var.name][1]
-    data = pc.variables[k].encoded()
-    entry.cave_bytes = entry.cave_bytes[:at] + data + entry.cave_bytes[at + len(data) :]
+    if not var.writable:
+        entry = home(pc)
+        if entry is None:
+            return
+        at = built_variables(pc)[var.name][1]
+        data = pc.variables[k].encoded()
+        entry.cave_bytes = entry.cave_bytes[:at] + data + entry.cave_bytes[at + len(data) :]
 
 
 # -- project (.cmproj format 5) -----------------------------------------------------------
@@ -256,26 +293,68 @@ def new_cave_entry(session: Session, hook: int, source: str = DEFAULT_SOURCE) ->
     return ProEntry("cave", hook, off, nops, source=source)
 
 
-def new_nop_entry(session: Session, offset: int) -> ProEntry:
-    """NOPs over the one instruction at ``offset`` (instruction-aligned)."""
+def new_nop_entry(session: Session, offset: int, length: int | None = None) -> ProEntry:
+    """NOPs over the instruction(s) at ``offset`` (instruction-aligned)."""
     base = session.require_game().module_base
-    code = _reader(session)(base + offset, 16)
-    insn = cv.decode_at(code, base + offset)[0]
-    if insn.code == ix.Code.INVALID:
+    if length is None:
+        code = _reader(session)(base + offset, 16)
+        insn = cv.decode_at(code, base + offset)[0]
+        if insn.code == ix.Code.INVALID:
+            raise LockFailed("couldn't read the game code there")
+        return ProEntry("nop", offset, code[: insn.len])
+    if length < 1:
+        raise LockFailed("a NOP entry needs at least 1 byte")
+    code = _reader(session)(base + offset, length)
+    insns = cv.decode_at(code, base + offset)
+    if (
+        not insns
+        or any(i.code == ix.Code.INVALID for i in insns)
+        or sum(i.len for i in insns) != length
+    ):
+        raise LockFailed("selection doesn't end on an instruction boundary")
+    return ProEntry("nop", offset, code)
+
+
+def new_bytes_entry(session: Session, offset: int, on: bytes, off: bytes | None = None) -> ProEntry:
+    """A Bytes entry at module ``offset`` with replacement ``on`` bytes."""
+    if not on:
+        raise LockFailed("a bytes entry needs at least 1 byte")
+    if off is None:
+        base = session.require_game().module_base
+        off = _reader(session)(base + offset, len(on))
+    if len(off) != len(on):
         raise LockFailed("couldn't read the game code there")
-    return ProEntry("nop", offset, code[: insn.len])
+    return ProEntry("bytes", offset, off, on)
 
 
 def context(
-    pc: ProCheat, entry: ProEntry, org: int | None = None, module_size: int | None = None
+    pc: ProCheat,
+    entry: ProEntry,
+    org: int | None = None,
+    module_size: int | None = None,
+    *,
+    preview: bool = False,
 ) -> CaveContext:
-    """What a cave's source is assembled with: its place, its hook, (for a cave other
-    than the home cave) the variables' addresses as symbols, and the module's size
-    (bare numbers in the source are module offsets and must be inside it)."""
+    """What a cave's source is assembled with: its place, its hook, variables' addresses
+    as symbols (const vars for non-home caves; writable slots for all caves), and the
+    module's size."""
     where = entry.cave if org is None else org
     if where is None:
         raise LockFailed("the cave isn't placed yet")
-    symbols = {} if entry is home(pc) else variable_addresses(pc)
+    if entry is home(pc):
+        symbols: dict[str, int] = {}
+    else:
+        h = home(pc)
+        symbols = (
+            {name: h.cave + at for name, (_t, at) in built_variables(pc).items()}
+            if h is not None and h.cave is not None
+            else {}
+        )
+    for v in writable_variables(pc):
+        if v.slot is not None:
+            symbols[v.name] = v.slot
+        elif preview:
+            symbols[v.name] = where
     return CaveContext(where, entry.offset, entry.off, symbols, module_size)
 
 
@@ -285,9 +364,13 @@ def assemble(
     assembler: Assembler,
     org: int | None = None,
     module_size: int | None = None,
+    *,
+    preview: bool = False,
 ) -> AsmResult:
-    variables = pc.variables if entry is home(pc) else ()
-    return assembler.assemble(entry.source, context(pc, entry, org, module_size), variables)
+    variables = const_variables(pc) if entry is home(pc) else ()
+    return assembler.assemble(
+        entry.source, context(pc, entry, org, module_size, preview=preview), variables
+    )
 
 
 def module_size(session: Session) -> int:
@@ -299,6 +382,26 @@ def _round16(n: int) -> int:
     return (n + 15) & ~15
 
 
+def _place_writable_slots(
+    session: Session,
+    pc: ProCheat,
+    others: Sequence[ProCheat],
+    open_rooms: Sequence[sites.Range],
+) -> None:
+    base = session.require_game().module_base
+    for k, v in enumerate(pc.variables):
+        if not v.writable or v.slot is not None:
+            continue
+        slot_reserved = [
+            *sites.slot_rooms(others, skip=pc.id),
+            *sites.slot_rooms([pc]),
+            *open_rooms,
+        ]
+        addr = cv.find_slot(session, extra_reserved=slot_reserved)
+        pc.variables[k] = replace(v, slot=addr - base)
+        log.info("action=pro_place_var id=%s var=%s slot=%#x", pc.id, v.name, addr - base)
+
+
 def build(
     session: Session,
     pc: ProCheat,
@@ -307,24 +410,23 @@ def build(
     others: Iterable[ProCheat] = (),
     open_rooms: Iterable[sites.Range] = (),
 ) -> AsmResult:
-    """Assemble ``entry``, place its cave the first time, check the cave budget, and
-    store the cave bytes and the jump. Returns the assembler's result; on an error the
-    entry is unchanged. NoRoom when it doesn't fit (AC-8.2). ``open_rooms``: the code
-    lines of the cheats in My cheats (``sites.open_rooms``), never used for a cave.
-    When the home cave's variables move, the cheat's other caves are re-assembled;
-    one that can't be is marked ``stale`` (it can't be turned on until rebuilt)."""
+    """Assemble ``entry``, place its cave (and any unplaced writable variable slots),
+    check the cave budget, and store the cave bytes and the jump."""
     if entry.kind != "cave":
         raise ValueError("only a cave entry is assembled")
+    others_list = list(others)
+    open_list = list(open_rooms)
     size_limit = module_size(session)
     mine = ProCheat(pc.id, pc.name, [e for e in pc.entries if e is not entry])
     reserved = [
-        *sites.cave_rooms(others, skip=pc.id),
+        *sites.cave_rooms(others_list, skip=pc.id),
         *sites.cave_rooms([mine]),
-        *open_rooms,
+        *open_list,
     ]
     before = variable_addresses(pc)
+    orig_slots = [v.slot for v in pc.variables]
     if entry.cave is None:
-        trial = assemble(pc, entry, assembler, entry.offset + FAR, size_limit)
+        trial = assemble(pc, entry, assembler, entry.offset + FAR, size_limit, preview=True)
         if not trial.ok:
             return trial
         size = len(trial.code)
@@ -338,12 +440,22 @@ def build(
             addr = cv.find_cave(session, _round16(size), extra_reserved=reserved)
         entry.cave = addr - base
         log.info("action=pro_place id=%s cave=%#x size=%d", pc.id, entry.cave, size)
-    result = assemble(pc, entry, assembler, module_size=size_limit)
-    if not result.ok:
-        return result
-    room = sites.room_at(session, entry.cave, len(entry.cave_bytes), reserved)
-    if len(result.code) > room:
-        raise NoRoom(f"The cave needs {len(result.code)} bytes, {room} free.")
+    _place_writable_slots(session, pc, others_list, open_list)
+    try:
+        result = assemble(pc, entry, assembler, module_size=size_limit)
+        if not result.ok:
+            pc.variables[:] = [
+                replace(v, slot=s) for v, s in zip(pc.variables, orig_slots, strict=True)
+            ]
+            return result
+        room = sites.room_at(session, entry.cave, len(entry.cave_bytes), reserved)
+        if len(result.code) > room:
+            raise NoRoom(f"The cave needs {len(result.code)} bytes, {room} free.")
+    except NoRoom:
+        pc.variables[:] = [
+            replace(v, slot=s) for v, s in zip(pc.variables, orig_slots, strict=True)
+        ]
+        raise
     entry.cave_bytes = result.code
     entry.on = cv.jmp_patch(entry.offset, entry.cave, len(entry.off))
     entry.stale = False
@@ -397,13 +509,31 @@ def crosses_ff(addr: int, size: int) -> bool:
 class ProWriter:
     """Every Pro write goes through here (architecture-pro step 6 rule)."""
 
-    def __init__(self, session: Session, warn: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        session: Session,
+        warn: Callable[[str], None] | None = None,
+        journal: WriteJournal | None = None,
+    ) -> None:
         self.session = session
         self.warn = warn
+        self.journal = journal
         self._warned = False
 
-    def write(self, addr: int, data: bytes, source: str) -> None:
+    def write(
+        self,
+        addr: int,
+        data: bytes,
+        source: str,
+        *,
+        old: bytes | None = None,
+        record: bool = True,
+    ) -> None:
         game = self.session.require_game()
+        client = self.session.require_client()
+        prev = old
+        if self.journal is not None and record and prev is None:
+            prev = client.read(game.pid, addr, len(data))
         if crosses_ff(addr, len(data)):
             log.warning("action=pro_write_ff addr=%#x len=%d source=%s", addr, len(data), source)
             if not self._warned:
@@ -411,15 +541,31 @@ class ProWriter:
                 if self.warn is not None:
                     self.warn(FF_WARNING)
         log.info("action=pro_write addr=%#x len=%d source=%s", addr, len(data), source)
-        self.session.require_client().write(game.pid, addr, data)
+        client.write(game.pid, addr, data)
+        if self.journal is not None and record and prev is not None:
+            self.journal.record(game.pid, addr, prev, data, source)
 
-    def write_checked(self, addr: int, data: bytes, source: str) -> None:
+    def write_checked(
+        self,
+        addr: int,
+        data: bytes,
+        source: str,
+        *,
+        old: bytes | None = None,
+        record: bool = True,
+    ) -> None:
         """Write, then read back; WriteFailed when the console holds other bytes."""
-        self.write(addr, data, source)
         game = self.session.require_game()
-        got = self.session.require_client().read(game.pid, addr, len(data))
+        client = self.session.require_client()
+        prev = old
+        if self.journal is not None and record and prev is None:
+            prev = client.read(game.pid, addr, len(data))
+        self.write(addr, data, source, old=prev, record=False)
+        got = client.read(game.pid, addr, len(data))
         if got != data:
             raise WriteFailed(f"{addr:#x} didn't take the new bytes (read {got.hex(' ')})")
+        if self.journal is not None and record and prev is not None:
+            self.journal.record(game.pid, addr, prev, data, source)
 
 
 @dataclass(frozen=True)
@@ -427,11 +573,15 @@ class _Write:
     addr: int
     on: bytes
     off: bytes
-    what: str  # "cave", "jump" or "bytes"
+    what: str  # "data", "cave", "jump" or "bytes"
 
 
 def _writes(pc: ProCheat, base: int) -> list[_Write]:
     out = []
+    for v in writable_variables(pc):
+        if v.slot is None:
+            raise LockFailed(f"{pc.name}: variable {v.name!r} isn't placed yet")
+        out.append(_Write(base + v.slot, v.encoded(), bytes(v.vtype.size), "data"))
     for e in pc.entries:
         if e.kind == "cave":
             if e.cave is None or not e.cave_bytes or len(e.on) < JMP_REL32_SIZE:
@@ -440,22 +590,18 @@ def _writes(pc: ProCheat, base: int) -> list[_Write]:
             out.append(_Write(base + e.offset, e.on, e.off, "jump"))
         else:
             out.append(_Write(base + e.offset, e.on, e.off, "bytes"))
-    order = {"cave": 0, "jump": 1, "bytes": 2}
-    return sorted(out, key=lambda w: order[w.what])  # caves, then jumps, then the rest
+    order = {"data": 0, "cave": 1, "jump": 2, "bytes": 3}
+    return sorted(out, key=lambda w: order[w.what])  # data, caves, jumps, then the rest
 
 
 def enable(
     session: Session, pc: ProCheat, writer: ProWriter, enabled: Iterable[Cheat] = ()
 ) -> bool:
-    """Turn ``pc`` on (AC-8.4). Every site must hold its off-bytes (a cave: zeros, or
-    the same cave a cheat file left there); otherwise SiteChanged and nothing is
-    written. Then caves, jumps, other entries, each read back. Overlap (AC-8.8) when
-    an enabled cheat writes any of the same bytes.
-
-    When every site already holds its on-bytes (the cheat is in the game, e.g. after
-    a Refresh or an app restart while the game ran) nothing is written and True is
-    returned ("was already on"); otherwise False. Some sites on and some off is still
-    SiteChanged (QA BUG-03)."""
+    """Turn ``pc`` on (AC-8.4). Every site must hold its off-bytes (a cave or data slot:
+    zeros, or the initial bytes a cheat file left there); otherwise SiteChanged and
+    nothing is written. Then data slots, caves, jumps, other entries, each read back.
+    Runtime mutations to writable ``data`` slots never cause false mismatch when ``pc``
+    is already on."""
     game = session.require_game()
     client = session.require_client()
     if any(e.stale for e in pc.entries):
@@ -466,35 +612,43 @@ def enable(
     for w in writes:
         found = client.read(game.pid, w.addr, len(w.on))
         before.append(found)
-        if found != w.off and not (w.what == "cave" and found == w.on):
+        if found != w.off and not (w.what in ("cave", "data") and found == w.on):
             changed.append((w.addr, w.off, found))
-    if all(found == w.on for w, found in zip(writes, before, strict=True)):
+    code_writes = [(w, f) for w, f in zip(writes, before, strict=True) if w.what != "data"]
+    probe = code_writes or list(zip(writes, before, strict=True))
+    if probe and all(f == w.on for w, f in probe):
         log.info("action=pro_enable id=%s result=already_on", pc.id)
         return True
     if changed:
         raise SiteChanged(changed)
+    j_start = len(writer.journal.entries) if writer.journal is not None else 0
     done: list[tuple[_Write, bytes]] = []
     try:
         for w, found in zip(writes, before, strict=True):
             done.append((w, found))
-            writer.write_checked(w.addr, w.on, f"{pc.id}:{w.what}")
+            writer.write_checked(w.addr, w.on, f"{pc.id}:{w.what}", old=found)
     except CheatMakerError:
         _undo(writer, pc, done)
+        if writer.journal is not None:
+            writer.journal.rollback_since(j_start)
         raise
     log.info("action=pro_enable id=%s entries=%d", pc.id, len(pc.entries))
     return False
 
 
 def is_on(session: Session, pc: ProCheat) -> bool:
-    """Every site of ``pc`` holds its on-bytes right now (it runs in the game). A
-    stale or unbuilt cheat, or one that can't be read, is not on."""
+    """Every code site of ``pc`` holds its on-bytes right now (writable data slots may
+    mutate at runtime and are not required to equal their initial value)."""
     game = session.require_game()
     client = session.require_client()
     if any(e.stale for e in pc.entries):
         return False
     try:
         writes = _writes(pc, game.module_base)
-        return all(client.read(game.pid, w.addr, len(w.on)) == w.on for w in writes)
+        checks = [w for w in writes if w.what != "data"] or writes
+        return bool(checks) and all(
+            client.read(game.pid, w.addr, len(w.on)) == w.on for w in checks
+        )
     except (LockFailed, ReadFailed) as exc:
         log.info("action=pro_probe id=%s result=unknown reason=%s", pc.id, exc)
         return False
@@ -504,7 +658,7 @@ def _undo(writer: ProWriter, pc: ProCheat, done: list[tuple[_Write, bytes]]) -> 
     """Put back what a failed ``enable`` wrote, last write first (jumps before caves)."""
     for w, found in reversed(done):
         try:
-            writer.write(w.addr, found, f"{pc.id}:undo")
+            writer.write(w.addr, found, f"{pc.id}:undo", record=False)
         except CheatMakerError as exc:  # keep going: put back as much as we can
             log.warning("action=pro_enable_undo addr=%#x reason=%s", w.addr, exc)
 
@@ -516,10 +670,7 @@ def disable(
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Turn ``pc`` off (AC-8.5): jumps and other entries back first, then after
-    ``DISABLE_WAIT`` the caves are zeroed; every site is read back. (The UI thread
-    uses ``restore_sites`` and, ``DISABLE_WAIT`` later, ``clear_caves`` instead, so the
-    window doesn't stop for the wait.) False when the caves were left alone because a
-    jump leads there again (see ``clear_caves``)."""
+    ``DISABLE_WAIT`` the caves and data slots are zeroed; every site is read back."""
     if restore_sites(session, pc, writer):
         sleep(DISABLE_WAIT)
         return clear_caves(session, pc, writer)
@@ -528,27 +679,25 @@ def disable(
 
 def restore_sites(session: Session, pc: ProCheat, writer: ProWriter) -> bool:
     """The first half of ``disable``: jumps and other entries back, read back. True
-    when caves are left to zero (after ``DISABLE_WAIT``, with ``clear_caves``)."""
+    when caves or data slots remain to zero (after ``DISABLE_WAIT``, with ``clear_caves``)."""
     game = session.require_game()
     writes = _writes(pc, game.module_base)
-    for w in (w for w in writes if w.what != "cave"):
-        writer.write_checked(w.addr, w.off, f"{pc.id}:{w.what}")
+    for w in (w for w in writes if w.what not in ("cave", "data")):
+        writer.write_checked(w.addr, w.off, f"{pc.id}:{w.what}", old=w.on)
     log.info("action=pro_disable id=%s", pc.id)
-    return any(w.what == "cave" for w in writes)
+    return any(w.what in ("cave", "data") for w in writes)
 
 
 def clear_caves(session: Session, pc: ProCheat, writer: ProWriter) -> bool:
-    """The second half of ``disable``: zero the caves. Right before, every other site
-    is read: unless all of them still hold their off-bytes (no jump leads into a cave),
-    nothing is written and False is returned (QA BUG-13: it went on again meanwhile,
-    or the sites can't be read). A cave left in place is harmless; a zeroed cave that
-    a jump leads into crashes the game."""
+    """The second half of ``disable``: zero the caves and writable data slots."""
     game = session.require_game()
     client = session.require_client()
     writes = _writes(pc, game.module_base)
     try:
         back = all(
-            client.read(game.pid, w.addr, len(w.off)) == w.off for w in writes if w.what != "cave"
+            client.read(game.pid, w.addr, len(w.off)) == w.off
+            for w in writes
+            if w.what not in ("cave", "data")
         )
     except (LockFailed, ReadFailed) as exc:
         log.info("action=pro_disable id=%s caves=kept reason=%s", pc.id, exc)
@@ -556,8 +705,11 @@ def clear_caves(session: Session, pc: ProCheat, writer: ProWriter) -> bool:
     if not back:
         log.info("action=pro_disable id=%s caves=kept reason=site_on", pc.id)
         return False
-    for w in (w for w in writes if w.what == "cave"):
-        writer.write_checked(w.addr, w.off, f"{pc.id}:cave")
+    for w in writes:
+        if w.what == "cave":
+            writer.write_checked(w.addr, w.off, f"{pc.id}:cave", old=w.on)
+        elif w.what == "data":
+            writer.write_checked(w.addr, w.off, f"{pc.id}:data", old=None)
     log.info("action=pro_disable id=%s caves=cleared", pc.id)
     return True
 
@@ -576,16 +728,31 @@ def set_variable(
     writer: ProWriter | None = None,
     on: bool = False,
 ) -> str:
-    """Give variable ``name`` a new value (AC-8.7). Variables sit at fixed offsets at
-    the end of the built home cave, so the value's bytes are patched there and nothing
-    is re-assembled: a source edited but not built (or refused for lack of room) never
-    reaches the cave, and the cave never changes size (QA BUG-06). ``assembler`` isn't
-    needed for that and is ignored. Returns ``SAVED`` (the cheat is off: only the
-    stored bytes changed) or ``WRITTEN`` (on: the variable's bytes were written live and
-    read back). ValueError for a value that doesn't fit."""
+    """Give variable ``name`` a new value (AC-8.7). Const variables patch the built
+    home cave; writable variables patch their placed `.data` slot."""
     del assembler
     var = pc.variable(name)
-    new_var = Variable(var.name, var.vtype, value, var.comment)  # validates the value
+    new_var = Variable(
+        var.name, var.vtype, value, var.comment, writable=var.writable, slot=var.slot
+    )
+    if on and (session is None or writer is None):
+        raise ValueError("a live rewrite needs the session and the writer")
+    k = pc.variables.index(var)
+    data = new_var.encoded()
+    if var.writable:
+        if var.slot is None:
+            raise LockFailed(f"{pc.name}: variable {name!r} isn't placed yet")
+        if not layout_current(pc):
+            raise LockFailed(
+                f"{pc.name}: the variables changed since the cave was built; build the cave first"
+            )
+        pc.variables[k] = new_var
+        if not on:
+            return SAVED
+        assert session is not None and writer is not None
+        base = session.require_game().module_base
+        writer.write_checked(base + var.slot, data, pc.id, old=None)
+        return WRITTEN
     entry = home(pc)
     if entry is None or entry.cave is None or not entry.cave_bytes:
         raise LockFailed(f"{pc.name}: there is no built cave for the variable")
@@ -593,19 +760,35 @@ def set_variable(
         raise LockFailed(
             f"{pc.name}: the variables changed since the cave was built; build the cave first"
         )
-    k = pc.variables.index(var)
     at = built_variables(pc)[name][1]
-    data = new_var.encoded()
-    if on and (session is None or writer is None):
-        raise ValueError("a live rewrite needs the session and the writer")
+    prev_var = entry.cave_bytes[at : at + len(data)]
     pc.variables[k] = new_var
     entry.cave_bytes = entry.cave_bytes[:at] + data + entry.cave_bytes[at + len(data) :]
     if not on:
         return SAVED
     assert session is not None and writer is not None
     base = session.require_game().module_base
-    writer.write_checked(base + entry.cave + at, data, pc.id)
+    writer.write_checked(base + entry.cave + at, data, pc.id, old=prev_var)
     return WRITTEN
+
+
+def read_variable(session: Session, pc: ProCheat, name: str) -> float | int:
+    """Read variable ``name``'s live value from console memory."""
+    var = pc.variable(name)
+    game = session.require_game()
+    client = session.require_client()
+    if var.writable:
+        if var.slot is None:
+            raise LockFailed(f"{pc.name}: variable {name!r} isn't placed yet")
+        addr = game.module_base + var.slot
+    else:
+        entry = home(pc)
+        built = built_variables(pc)
+        if entry is None or entry.cave is None or name not in built:
+            raise LockFailed(f"{pc.name}: there is no built cave for the variable")
+        addr = game.module_base + entry.cave + built[name][1]
+    raw = client.read(game.pid, addr, var.vtype.size)
+    return var.vtype.decode(raw)
 
 
 __all__ = [
@@ -623,6 +806,7 @@ __all__ = [
     "built_variables",
     "clear_caves",
     "compile_cheat",
+    "const_variables",
     "context",
     "crosses_ff",
     "disable",
@@ -632,8 +816,10 @@ __all__ = [
     "is_on",
     "layout_current",
     "module_size",
+    "new_bytes_entry",
     "new_cave_entry",
     "new_nop_entry",
+    "read_variable",
     "record_layout",
     "refresh",
     "restore",
@@ -643,4 +829,5 @@ __all__ = [
     "take_value",
     "variable_addresses",
     "variable_offsets",
+    "writable_variables",
 ]
