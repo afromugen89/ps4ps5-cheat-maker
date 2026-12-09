@@ -763,17 +763,33 @@ where it got stuck.
 ## 10. Pro mode (for experienced users)
 
 Pro is a second window for people who want to make each decision themselves. You scan by
-hand, find the instruction behind a value, read code and memory, and write NOP, byte and
-code-cave cheats in assembly. It uses the main window's connection and game, so connect
-there first. Then press **Pro** in the main window.
+hand, find the instruction behind a value, read and edit code and memory, apply safe
+NOP or inline patches, write code-cave cheats in assembly, filter hits, and inspect
+threads with an interactive debugger. It uses the main window's connection and game, so
+connect there first. Then press **Pro** in the main window — or jump straight from a
+guided screen:
+
+- **Find a value**: select result(s) and press **Open in Pro** (to Address list), or
+  right-click for **Watch in Pro**, **Watch accesses in Pro**, **Memory in Pro**, and
+  **Copy selected** / **Copy address**.
+- **My cheats**: select a cheat and press **Edit in Pro** (or right-click to jump to its
+  address in Address list, Watch, or Code).
+- **Lock it** / **Make it work**: press **Code in Pro** (from Lock it) or **Watch in
+  Pro** (from Make it work) to inspect or build the cheat by hand.
 
 > The first time you open Pro on a game it reminds you: single-player and offline only,
 > and back up your save first. Pro changes the game's memory and code directly.
 
 The line at the top shows the same game as the main window (title, title ID, version,
-PID). If the game closes, every tab says "Game not running" within a few seconds and any
-watch stops. Start the game again, then press **Refresh** in the main window. Pro has its
-own status line at the bottom; messages from Pro show there, not in the main window.
+PID) alongside four quick-launch buttons: **Debugger**, **Kernel log**, **Patch log**,
+and **Undo last write**. If the game closes, every tab says "Game not running" within a
+few seconds and any watch or debug session stops. Start the game again, then press
+**Refresh** in the main window. Pro has its own status line at the bottom; messages from
+Pro show there, not in the main window.
+
+Across all Pro tables (Scanner, Address list, Code, Memory, Watch, Access sampler, Patch
+log) you can select one or more rows and press **Ctrl+C** or right-click to copy cleanly
+formatted text into Notepad.
 
 ### 10.1 Scanner and Address list
 
@@ -787,14 +803,18 @@ own status line at the bottom; messages from Pro show there, not in the main win
     left. Results come 1,000 at a time with the current, previous and (where the PS5
     gives it) first value.
   - **Find AOB** searches the game's code for bytes, with `??` for any byte.
-  - Double-click a result, or press **Add to address list**.
+  - Double-click a result, or press **Add to address list**. Right-click (or **Ctrl+C**)
+    to **Show in Memory**, copy addresses, or copy full rows.
 - **Address list**:
   - Type in **Value** to set it once. Tick **Freeze** to keep it there (10 times a
-    second).
+    second). Tick **Auto-refresh** to poll live values every second in place without
+    resetting selection or editors.
   - Group, comment and description are yours to fill in. The badge says whether a
     cheat made from the address could run in CheatRunner.
+  - **Make cheat** turns selected rows straight into cheats in My cheats. **Save list...**
+    and **Load list...** save and reload your address list as JSON.
   - **Show in Memory**, **Pointer scan...**, **Find what writes** and **Find what
-    accesses** work on the picked rows.
+    accesses** work on the picked rows, plus **Ctrl+C** / right-click copy actions.
 
 Only one search runs on the PS5 at a time. A Pro scan replaces the main window's search
 and the other way round, and each side says so.
@@ -802,47 +822,74 @@ and the other way round, and each side says so.
 ### 10.2 Code and Memory
 
 - **Code** shows 256 instructions at a time from any address (`eboot.bin+0x1234` or
-  `0x...`).
+  `0x...`), with a **Safety** column marking each instruction `Safe`, `Risky`, or
+  `Dangerous` (static flag, flow, register-write, and bare-pointer checks).
   - Double-click a jump or call to follow it; use **Back** and **Forward** to retrace.
   - Places a cheat that is on has patched show the cheat's name. **Show original** shows
     the game's own bytes there.
-  - **Copy AOB** copies a fingerprint of the instruction (changing addresses left as
-    `??`).
-  - **Make NOP entry**, **Make cave entry** and **What does it access?** work on the
-    picked instruction.
-- **Memory** shows 4 KiB at a time in hex, with every number type at the picked byte.
-  `??` marks memory the game doesn't have. It is read-only for now.
+  - Select one row or multiple contiguous/non-contiguous rows and right-click (or
+    **Ctrl+C**) for **Copy disassembly**, **Copy instructions only**, **Copy address** /
+    **Copy addresses**, **Copy bytes**, and **Copy AOB** (wildcards on changing
+    addresses).
+  - **Test NOP** temporarily NOPs a single instruction or a contiguous block in live
+    memory so you can verify the effect right away, then press **Restore test** or **Keep
+    test as cheat** (prompts before touching `Risky` or `Dangerous` instructions).
+  - **Patch...** opens the inline patch dialog for the selected instruction(s): write
+    **Assembly** (NASM) or **Hex bytes**, or use 1-click **Fill with NOPs**, **Invert
+    branch**, or **Force jump**. Live preview automatically pads shorter replacements with
+    NOPs and refuses instructions too large for the selection. Press **Test live** /
+    **Restore live** before clicking **Keep as cheat** or **Save patch**.
+  - **Make NOP entry**, **Make cave entry**, **What does it access?**, and **Debug /
+    Breakpoint here...** work on the picked instruction(s).
+- **Memory** shows 4 KiB at a time in hex, with every live-editable number type in the
+  value inspector on the right (`??` marks unmapped memory, which stays read-only).
+  - Double-click any mapped byte in the hex grid, right-click **Edit hex bytes...**, or
+    type a new value in the inspector and press **Enter** to write directly to game
+    memory (all edits are recorded in the **Patch log** for undo).
+  - **Follow pointer** reads the 8-byte pointer at the picked byte and jumps there; use
+    **Back** and **Forward** to move through your history, or right-click / **Ctrl+C**
+    to copy addresses, bytes, or 16-byte rows.
 
 ### 10.3 Watch: find what writes or accesses
 
 1. Add up to 4 addresses with their size and **Writes** or **Accesses** (or press Find
-   what writes / Find what accesses in the address list).
-2. Press **Start** and play until the value changes. The game pauses for a moment at each
+   what writes / Find what accesses in the address list or from guided mode).
+2. Optional **Filter**: enter an expression such as `[r12+0x8] == 0x40048`,
+   `qword [r12] == 0x405100`, `rcx > 0`, or `r12 in 0x20000100, 0x20000800` before
+   starting. Only matching hits count in the instruction table; filtered-out hits are
+   counted separately below the filter box.
+3. Press **Start** and play until the value changes. The game pauses for a moment at each
    hit.
-3. Each instruction that touched the value is listed with its hit count and the registers
+4. Each instruction that touched the value is listed with its hit count and the registers
    of its first and last hit. The list stays when the watch ends (Stop, 60 s or 500 hits;
-   see `pro_watch_seconds` and `pro_watch_hits` in settings.json).
-4. Pick a row, then **Show in Code**, **Make cave entry here** or **Make NOP entry
+   see `pro_watch_seconds` and `pro_watch_hits` in settings.json). Use right-click or
+   **Ctrl+C** to copy selected rows, **Copy instructions only**, or **Copy registers**.
+5. Pick a row, then **Show in Code**, **Make cave entry here** or **Make NOP entry
    here**.
 
 The register columns say "(unverified)" until a console test has proven them; check them
 before you rely on them. The debugger needs TCP port **755** open on the PC. If Windows
 Firewall blocks it, Pro says so within 10 seconds: allow Cheat Maker on private networks.
-Only one part of the app can use the debugger at a time. While a Pro watch runs, Lock it,
-Make it work, Find the real one, Find it next time and Bring them over don't wait: they
-stop at once with "The debugger is in use by Pro's Watch tab". Stop the watch, then try
-again. It works the other way round too: a Pro watch can't start while one of them is
-watching.
+Only one part of the app can use the debugger at a time. While a Pro watch (or the
+interactive debugger) runs, Lock it, Make it work, Find the real one, Find it next time
+and Bring them over don't wait: they stop at once with "The debugger is in use by ...".
+Stop the watch or detach the debugger, then try again. It works the other way round too:
+a Pro watch can't start while one of them is watching.
 
 **What does it access?** (under the Watch list, or from Code) hooks an instruction for 20
 seconds without stopping the game. It lists every address it read or wrote, the object
-(the register it uses) and how often it was seen. The hook comes out at the end. While it
-runs, the Player only collect (Lock it, Make it work, Find it again, Bring them over) can't
-start: it says the sampler is using the space it needs. Wait for the sample to end, or
-stop it. If the
-game has no spare room for the sampler, Pro says so. With `"trace_exec_breakpoint": true`
-in settings.json (the same opt-in as Find the real one), it offers to watch the instruction
-instead, which pauses the game each time the instruction runs.
+(the register it uses) and how often it was seen. An optional sampler **Filter** (`[reg+off]
+== value` or `qword [reg+off] == value`) compiles directly into the sampler cave so only
+matching objects are collected. When 2 or more distinct objects are captured, press
+**Compare objects...** to compare 4-byte fields across the first `0x200` bytes with
+player-unique fields listed first; press **Use as condition** to insert a player-only
+check straight into your open cave (or **Copy condition** to copy it to the clipboard).
+The hook comes out at the end. While it runs, the Player only collect (Lock it, Make it
+work, Find it again, Bring them over) can't start: it says the sampler is using the space
+it needs. Wait for the sample to end, or stop it. If the game has no spare room for the
+sampler, Pro says so. With `"trace_exec_breakpoint": true` in settings.json (the same
+opt-in as Find the real one), it offers to watch the instruction instead, which pauses
+the game each time the instruction runs.
 
 ### 10.4 Cheats: entries, caves and variables
 
@@ -852,7 +899,9 @@ Make it work leave it alone and say so.
 
 A Pro cheat is a list of **entries**:
 
-- **Bytes**: new bytes at a place.
+- **Bytes**: new bytes at a place. Press **Add patch...** or select a Bytes / NOP entry
+  to inspect its **Original** and **Patched** disassembly side by side (**Edit patch...**
+  opens the inline patch dialog; **Copy patch** copies the entry to the clipboard).
 - **NOP**: an instruction switched off.
 - **Cave**: your assembly in spare space at the end of the game's code, reached by a jump
   at the hook.
@@ -864,20 +913,30 @@ The cave editor uses NASM syntax. It gives you:
 - `original`: those instructions;
 - each variable by name.
 
+Press **Insert template...** to insert red-zone-safe NASM snippets adapted to the hooked
+instruction (**Never goes down**, **Always full**, **Half damage**, **Compare field**,
+**Compare register**, **Multiply value (float)**, **Keep value**, **Safe stack frame**),
+**Copy asm** / **Copy bytes** to copy source or machine code, and **Ctrl+S** / **Ctrl+B**
+to build.
+
 Bytes appear next to the text as you type, or the first error with its line. **Build**
 places the cave and keeps it. The editor says how big the cave is and how much room is
 free.
 
-**Variables** are constants at the end of the cave (int8 to int64, unsigned, float,
-double). Changing a value patches it straight into the built cave, and into the game when
-the cheat is on. Tick **In file** for the one variable CheatRunner users may change.
+**Variables** default to read-only constants at the end of the cave (int8 to int64,
+unsigned, float, double). Tick **Writable** to place a variable in spare writable data
+instead (accessed RIP-relatively from the cave, e.g. `[rel my_var]`) so the cave can
+write to it at runtime and live edits read/write the data slot while the cheat is on.
+Changing a constant variable patches it straight into the built cave, and into the game
+when the cheat is on. Tick **In file** for the one variable CheatRunner users may change.
 
 **On** turns the cheat on:
 
 - Every place must still hold the bytes recorded for it. Otherwise nothing is written and
   Pro shows what it expected and what it found.
 - Two cheats that change the same bytes can't be on together.
-- Turning off puts the jump back first and clears the cave half a second later.
+- Turning off puts the jump back first, zeroes the cave half a second later, and clears any
+  writable data slots back to zero.
 
 If the editor says **Assembler not found**, reinstall Cheat Maker or set `nasm_path` in
 settings.json to your `nasm.exe`. Turning cheats on and exporting still work without it.
@@ -894,6 +953,29 @@ settings.json to your `nasm.exe`. Turning cheats on and exporting still work wit
 
 Pro cheats are saved in the game's notes (`.cmproj`) with their source and their built
 bytes, and **Bring them over** moves them to a new game version like any other cheat.
+
+### 10.6 Patch log, Kernel log, and Interactive Debugger
+
+- **Patch log & Undo**: every memory or code write made from Pro tabs or dialogs (not
+  freezer ticks) is logged with timestamp, address, old bytes, new bytes, and source. Use
+  **Undo last write** in the top bar for single-step rollback, or open **Patch log** to
+  **Undo selected**, **Undo all active** in reverse order (with read-back verification and
+  a prompt if memory changed meanwhile), or **Copy log** to Notepad. Switching games or
+  restarting the game clears the session journal.
+- **Kernel log**: opens a read-only TCP reader connected to PS5 port `3232` that
+  highlights page faults/crashes and warnings, with **Faults / crashes only**, text
+  search, clear, and copy.
+- **Debugger**: press **Debugger** in the top bar (or right-click an instruction in **Code**
+  and pick **Debug / Breakpoint here...**). Supports **Attach** / **Detach**, **Halt** /
+  **Continue**, **Step in**, **Step over**, **Step out**, **Run to...**, up to 28 user
+  software breakpoints (slots `0–27`, leaving `28–29` for internal stepping) and 4
+  hardware watchpoints, editable general registers/flags, `XMM0–15` floats/hex (from
+  FXSAVE), 16 stack entries, thread list (suspend/resume), and disassembly around `RIP`.
+  While stopped, the freezer and scans pause automatically and resume when you continue
+  or detach. Detaching or closing the window removes all breakpoints and watchpoints so
+  the game runs cleanly. *(The interactive debugger and XMM offsets are verified on
+  emulated/loopback tests pending real-PS5 console tests C-P19 / S-P4 to S-P7.)*
+
 
 ---
 
