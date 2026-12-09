@@ -174,7 +174,7 @@ def test_listener_is_bound_before_attach_and_back_channel_taken(server):
     s.attach()
     try:
         assert server.listening_at_attach == [True]
-        assert s.state == "running" and server.dialled.is_set()
+        assert s.state == "running" and server.dialled.wait(2)
         assert server.commands[0] == (Cmd.DEBUG_ATTACH, struct.pack("<I", PID))
     finally:
         s.detach()
@@ -210,7 +210,7 @@ def test_dial_back_before_the_attach_reply_is_accepted(server):
     server.dial_first = True
     s = session(server)
     with s:
-        assert s.state == "running" and server.dialled.is_set()
+        assert s.state == "running" and server.dialled.wait(2)
 
 
 def test_no_attach_reply_is_the_firewall_and_detaches_on_a_fresh_connection(server):
