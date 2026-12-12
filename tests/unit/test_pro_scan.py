@@ -158,3 +158,21 @@ def test_badges(session):
     b = ad.row_badge(session, static)
     assert b.target == CHEATRUNNER and b.notes == (WRITTEN_ONCE,)
     assert ad.as_cheat(session, static).name == f"eboot.bin+{STATIC_ADDR - MODULE_BASE:#x}"
+
+
+def test_pro_scan_forwards_keep_first_and_keep_previous(session, monkeypatch):
+    seen = []
+    client = session.require_client()
+    real = client.scan_start
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs.get("keep_first"), kwargs.get("keep_previous")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(client, "scan_start", spy)
+    scan = sc.ProScan(session)
+    scan.claim()
+    scan.first(sc.ALL_READABLE, ValueType.INT8, Compare.UNKNOWN)
+    scan.claim()
+    scan.first(sc.ALL_READABLE, ValueType.INT8, Compare.UNKNOWN, keep_previous=True)
+    assert seen == [(True, False), (True, True)]

@@ -212,3 +212,29 @@ def test_pointer_scan_opens_with_the_address(pro, monkeypatch):
     lst.exec_dialog = lambda dlg: seen.append((dlg.target, dlg.vtype))
     lst.pointer_btn.click()
     assert seen == [(HP_ADDR, ValueType.INT32)]
+
+
+def test_keep_previous_checkbox_state_and_forwarding(pro, monkeypatch):
+    s = pro.scanner
+    assert not s.keep_previous.isChecked() and s.keep_previous.isEnabled()
+
+    seen = []
+    client = pro.ctl.session.require_client()
+    real = client.scan_start
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs.get("keep_first"), kwargs.get("keep_previous")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(client, "scan_start", spy)
+
+    first(s, "", cmp=Compare.UNKNOWN, vtype=ValueType.INT32)
+    assert seen[-1] == (True, False)
+    assert not s.keep_previous.isEnabled()
+
+    s.new_btn.click()
+    assert s.keep_previous.isEnabled()
+
+    s.keep_previous.setChecked(True)
+    first(s, "", cmp=Compare.UNKNOWN, vtype=ValueType.INT32)
+    assert seen[-1] == (True, True)

@@ -800,8 +800,10 @@ formatted text into Notepad.
     or double) and a compare (exact, between, greater or less than, increased or
     decreased (by), changed, unchanged, unknown first value).
   - Press **First scan**, change the value in the game, then **Next scan** until few are
-    left. Results come 1,000 at a time with the current, previous and (where the PS5
-    gives it) first value.
+    left. Results come 1,000 at a time with the current, previous and (for **Unknown first
+    value** when PS5Debug-NG supports it) first value. Tick **Keep previous** before
+    starting an Unknown scan to also retain true prior-scan values in **Previous** (off by
+    default so early Next scans stay fast on large games).
   - **Find AOB** searches the game's code for bytes, with `??` for any byte.
   - Double-click a result, or press **Add to address list**. Right-click (or **Ctrl+C**)
     to **Show in Memory**, copy addresses, or copy full rows.

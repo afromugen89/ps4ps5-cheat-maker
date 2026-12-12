@@ -195,6 +195,11 @@ SCAN_PROGRESS = "{pct}% · {left}"
 SCAN_CANCELLED = "Search cancelled."
 AOB_FOUND = "{n} place(s) match in the game's code."
 AOB_TIP = "Bytes as hex pairs, ?? for any byte, e.g. C4 C1 7A 11 ?? 24"
+SCAN_KEEP_PREV = "Keep previous"
+SCAN_KEEP_PREV_TIP = (
+    "For Unknown first value scans: keep prior-scan values on the PS5 (rewrites a spill "
+    "file each Next scan, so early scans can be slower on large games)."
+)
 ADDRESSES = "Addresses you keep. Type in Value to set it once; tick Freeze to keep it there."
 ADD_ADDRESS = "Where (e.g. 0x20000040 or eboot.bin+0x4010):"
 ADDED = "Added {n} address(es) to the address list."

@@ -116,10 +116,14 @@ TS_RESCAN_ALIASING = 0x100
 # game memory never crosses the network. Engine bits / request flags from PROTOCOL.md.
 TSE_SNAPSHOT = 0x08
 TSE_SNAPSHOT_SEGMENTS = 0x10
+TSE_SNAPSHOT_FIRST = 0x40
+TSE_SNAPSHOT_PREVIOUS = 0x80
 TSE_FLOAT_POLICY = 0x400
 TS_SERVER_RESIDENT = 0x02
 TS_SNAPSHOT = 0x04
 TS_SNAPSHOT_SEGMENTS = 0x10
+TS_SNAPSHOT_KEEP_FIRST = 0x20
+TS_SNAPSHOT_KEEP_PREVIOUS = 0x40
 TS_FLOAT_SIMPLE = 0x200
 """Floats only: skip values whose exponent is far from 1.0 (garbage bit patterns)."""
 SNAP_SEGMENT_MAX = 0x8000_0000  # a segment length is a u32
@@ -1225,11 +1229,25 @@ class Ps5DebugNgClient:
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
         ways: tuple[Scale, ...] = (),
+        *,
+        keep_first: bool = False,
+        keep_previous: bool = False,
     ) -> int:
         def start(c: Ps5DebugNgClient) -> int:
             if c is not self:
                 self._cancel_here()  # a search kept here while no link could be opened
-            return c._start(pid, regions, vtype, cmp, value, progress, cancel, ways)
+            return c._start(
+                pid,
+                regions,
+                vtype,
+                cmp,
+                value,
+                progress,
+                cancel,
+                ways,
+                keep_first=keep_first,
+                keep_previous=keep_previous,
+            )
 
         try:
             return self._run_search(start, open_link=True)
@@ -1321,6 +1339,9 @@ class Ps5DebugNgClient:
         progress: ProgressFn | None,
         cancel: threading.Event | None,
         ways: tuple[Scale, ...],
+        *,
+        keep_first: bool = False,
+        keep_previous: bool = False,
     ) -> int:
         self._cancel_here()
         ranges = merge_ranges(regions)
@@ -1343,7 +1364,15 @@ class Ps5DebugNgClient:
                 return 0
             cmp, value = Compare.BETWEEN, rng
         if cmp not in (Compare.EXACT, Compare.BETWEEN) or value is None:
-            return self._snapshot_start(pid, ranges, vtype, progress, cancel)
+            return self._snapshot_start(
+                pid,
+                ranges,
+                vtype,
+                progress,
+                cancel,
+                keep_first=keep_first,
+                keep_previous=keep_previous,
+            )
         hits = self._scan_ranges(pid, ranges, vtype, value, progress, cancel)
         self._scan = self._session(pid)
         self._scan.set_results(vtype, hits)
@@ -1403,6 +1432,9 @@ class Ps5DebugNgClient:
         vtype: ValueType,
         progress: ProgressFn | None,
         cancel: threading.Event | None,
+        *,
+        keep_first: bool = False,
+        keep_previous: bool = False,
     ) -> int:
         need = TSE_SNAPSHOT | TSE_SNAPSHOT_SEGMENTS
         if not self._has_turbo() or self._engines & need != need:
@@ -1416,7 +1448,15 @@ class Ps5DebugNgClient:
             for s in range(start, end, SNAP_SEGMENT_MAX)
         ]
         float_flags = TS_FLOAT_SIMPLE if vtype.is_float and self._engines & TSE_FLOAT_POLICY else 0
-        flags = TS_SNAPSHOT | TS_SNAPSHOT_SEGMENTS | float_flags
+        first_flag = (
+            TS_SNAPSHOT_KEEP_FIRST if keep_first and self._engines & TSE_SNAPSHOT_FIRST else 0
+        )
+        prev_flag = (
+            TS_SNAPSHOT_KEEP_PREVIOUS
+            if keep_previous and self._engines & TSE_SNAPSHOT_PREVIOUS
+            else 0
+        )
+        flags = TS_SNAPSHOT | TS_SNAPSHOT_SEGMENTS | float_flags | first_flag | prev_flag
         hdr = struct.pack(
             "<IQIBBBII", pid, 0, 0, _NG_VTYPE[vtype], _NG_UNKNOWN, alignment_for(vtype), 0, flags
         )

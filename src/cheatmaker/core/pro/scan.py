@@ -122,6 +122,9 @@ class ProScan:
         value=None,
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
+        *,
+        keep_first: bool = True,
+        keep_previous: bool = False,
     ) -> int:
         """The first scan (worker thread), after ``claim``."""
         if cmp.needs_previous:
@@ -132,7 +135,15 @@ class ProScan:
             if self.session.search_owner is not self:
                 raise SearchReplaced(REPLACED)
             count = self.session.require_client().scan_start(
-                game.pid, maps, vtype, cmp, value, progress, cancel
+                game.pid,
+                maps,
+                vtype,
+                cmp,
+                value,
+                progress,
+                cancel,
+                keep_first=keep_first,
+                keep_previous=keep_previous,
             )
         self.vtype, self.count = vtype, count
         self.history = [f"{cmp.value} {value}" if value is not None else cmp.value]
