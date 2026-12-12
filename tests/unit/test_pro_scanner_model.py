@@ -409,3 +409,71 @@ def test_pages_past_the_end_are_empty():
     multi = MultiScan([a, b])
     assert multi.results(5, 3) == [] and multi.results(5, 10) == []
     assert [h.address for h in multi.results(5, 2)] == [0x30]
+
+
+def test_snapshot_keep_first_and_keep_previous_capability_gated():
+    from cheatmaker.console.ps5debug_ng import TS_SNAPSHOT_KEEP_FIRST, TS_SNAPSHOT_KEEP_PREVIOUS
+
+    # Pro requests keep_first=True by default -> sets TS_SNAPSHOT_KEEP_FIRST (not KEEP_PREVIOUS)
+    srv = FakeNgServer(snapshot=True, snapshot_first=True, snapshot_previous=True)
+    cl = _connect(srv)
+    regions = [m for m in cl.maps(PID) if m.writable]
+    cl.scan_start(PID, regions, ValueType.INT32, Compare.UNKNOWN, None, keep_first=True)
+    assert srv.scan_flags[-1] & TS_SNAPSHOT_KEEP_FIRST
+    assert not (srv.scan_flags[-1] & TS_SNAPSHOT_KEEP_PREVIOUS)
+
+    srv.fake.poke(PID, HEALTH_ADDR, struct.pack("<i", 250))
+    cl.scan_next(Compare.INCREASED, None)
+    srv.fake.poke(PID, HEALTH_ADDR, struct.pack("<i", 180))
+    cl.scan_next(Compare.DECREASED, None)
+    [hit] = cl.scan_results(10)
+    assert hit.value == struct.pack("<i", 180)
+    assert hit.first == struct.pack("<i", 100)
+
+    # Explicit keep_previous=True sets both flags when server advertises both capabilities
+    cl.scan_start(
+        PID,
+        regions,
+        ValueType.INT32,
+        Compare.UNKNOWN,
+        None,
+        keep_first=True,
+        keep_previous=True,
+    )
+    assert srv.scan_flags[-1] & (TS_SNAPSHOT_KEEP_FIRST | TS_SNAPSHOT_KEEP_PREVIOUS) == (
+        TS_SNAPSHOT_KEEP_FIRST | TS_SNAPSHOT_KEEP_PREVIOUS
+    )
+
+    # Guided multi-type scan keeps both flags clear even when server advertises capabilities
+    cl.scan_start(
+        PID,
+        regions,
+        (ValueType.INT32, ValueType.FLOAT),
+        Compare.UNKNOWN,
+        None,
+        keep_first=True,
+        keep_previous=True,
+    )
+    assert all(
+        not (f & (TS_SNAPSHOT_KEEP_FIRST | TS_SNAPSHOT_KEEP_PREVIOUS)) for f in srv.scan_flags[-2:]
+    )
+    cl.close()
+
+    # Older NG server without TSE_SNAPSHOT_FIRST / TSE_SNAPSHOT_PREVIOUS ignores both requests
+    old_srv = FakeNgServer(snapshot=True)
+    old_cl = _connect(old_srv)
+    old_cl.scan_start(
+        PID,
+        regions,
+        ValueType.INT32,
+        Compare.UNKNOWN,
+        None,
+        keep_first=True,
+        keep_previous=True,
+    )
+    assert not (old_srv.scan_flags[-1] & (TS_SNAPSHOT_KEEP_FIRST | TS_SNAPSHOT_KEEP_PREVIOUS))
+    old_srv.fake.poke(PID, HEALTH_ADDR, struct.pack("<i", 77))
+    old_cl.scan_next(Compare.DECREASED, None)
+    [old_hit] = old_cl.scan_results(10)
+    assert old_hit.first is None
+    old_cl.close()

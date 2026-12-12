@@ -494,6 +494,9 @@ class FakeConsole:
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
         ways: tuple[Scale, ...] = (),
+        *,
+        keep_first: bool = False,
+        keep_previous: bool = False,
     ) -> int:
         self._alive()
         if cmp is Compare.UNKNOWN and not self.supports_unknown_scan:

@@ -207,12 +207,19 @@ class ConsoleClient(Protocol):
         progress: ProgressFn | None = None,
         cancel: threading.Event | None = None,
         ways: tuple[Scale, ...] = (),
+        *,
+        keep_first: bool = False,
+        keep_previous: bool = False,
     ) -> int:
         """First scan over ``regions``; returns the match count.
 
         A tuple of types (unknown value only) runs one search per type side by side;
         next scans narrow them all, results carry their ``vtype``, and a type left
         with no matches is dropped.
+
+        ``keep_first`` / ``keep_previous`` ask server-side unknown-value snapshots to
+        retain the first-scan / prior-scan values when supported by the console (off by
+        default so multi-type guided searches avoid extra disk spill).
 
         ``ways`` (percent search): ``cmp`` is BETWEEN and ``value`` the range as the game
         shows it. Part i searches type ``vtype[i]`` (or ``vtype`` for all) for

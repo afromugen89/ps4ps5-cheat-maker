@@ -11,6 +11,7 @@ from collections.abc import Callable
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -76,6 +77,8 @@ class ScannerTab(ProTab):
         for t in ValueType:
             self.vtype.addItem(t.label, t)
         self.vtype.setCurrentIndex(list(ValueType).index(ValueType.INT32))
+        self.keep_previous = QCheckBox(hints.SCAN_KEEP_PREV)
+        self.keep_previous.setToolTip(hints.SCAN_KEEP_PREV_TIP)
         self.compare = QComboBox()
         self.value = QLineEdit()
         self.value.setPlaceholderText("Value")
@@ -102,7 +105,7 @@ class ScannerTab(ProTab):
         self.aob_btn = QPushButton("Find AOB")
 
         r1 = QHBoxLayout()
-        for w in (QLabel("Where:"), self.region, QLabel("Type:"), self.vtype):
+        for w in (QLabel("Where:"), self.region, QLabel("Type:"), self.vtype, self.keep_previous):
             r1.addWidget(w)
         r1.addStretch(1)
         r2 = QHBoxLayout()
@@ -168,6 +171,7 @@ class ScannerTab(ProTab):
         self.new_btn.setEnabled(idle and (active or bool(self.aob_hits)))
         self.region.setEnabled(idle and not active)
         self.vtype.setEnabled(idle and not active)
+        self.keep_previous.setEnabled(idle and not active)
         self.cancel_btn.setEnabled(not idle)
         self.value.setEnabled(cmp is not None and cmp.needs_value)
         self.value2.setVisible(cmp is Compare.BETWEEN)
@@ -244,11 +248,20 @@ class ScannerTab(ProTab):
             self.msgs.say(hints.GUIDED_BUSY)
             return
         region = self.region.currentText()
+        keep_prev = self.keep_previous.isChecked()
         self._clear()
         self.scan.claim()  # here, on the UI thread, before the worker starts
 
         def work() -> int:
-            return self.scan.first(region, vtype, cmp, value, self._progress.emit, self._cancel)
+            return self.scan.first(
+                region,
+                vtype,
+                cmp,
+                value,
+                self._progress.emit,
+                self._cancel,
+                keep_previous=keep_prev,
+            )
 
         self._start(work, "pro_scan")
 

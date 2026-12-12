@@ -103,9 +103,13 @@ class FakeNgServer:
         refuse_flags: bool = False,
         snapshot: bool = False,
         aliasing: bool = False,
+        snapshot_first: bool = False,
+        snapshot_previous: bool = False,
     ) -> None:
         self.aliasing = aliasing
         self.snapshot = snapshot
+        self.snapshot_first = snapshot_first
+        self.snapshot_previous = snapshot_previous
         self.three_value_rows = False  # TURBOSCAN_GET rows carry the first value too
         self.get_requests: list[tuple[int, int]] = []  # (offset, count) per TURBOSCAN_GET
         # Per connection, like NG: {conn: {"pid","fmt","size","vals": {addr: bytes}}}
@@ -280,6 +284,9 @@ class FakeNgServer:
             c.sendall(OK if self.authed else struct.pack("<I", Status.DATA_NULL))
         elif cmd == Cmd.TURBOSCAN_CAPS:
             engines = (0x100 if self.parallel else 0) | (0x418 if self.snapshot else 0)
+            engines |= (0x40 if self.snapshot_first else 0) | (
+                0x80 if self.snapshot_previous else 0
+            )
             engines |= 0x202 if self.aliasing else 0
             caps = struct.pack("<IIII", 1, engines, 8, 0)
             c.sendall(OK + caps if self.turbo else ERR)
@@ -293,14 +300,12 @@ class FakeNgServer:
             r = self.residents.get(self._local.conn) or {"vals": {}}
             items = sorted(r["vals"].items())[start : start + count]
             prev, first = r.get("prev", {}), r.get("first", {})
+            three = self.three_value_rows or bool(r.get("keep_first"))
             recs = b"".join(
-                struct.pack("<Q", a)
-                + v
-                + prev.get(a, v)
-                + (first.get(a, v) if self.three_value_rows else b"")
+                struct.pack("<Q", a) + v + prev.get(a, v) + (first.get(a, v) if three else b"")
                 for a, v in items
             )
-            hdr = len(items) | (0x80000000 if self.three_value_rows else 0)
+            hdr = len(items) | (0x80000000 if three else 0)
             c.sendall(OK + struct.pack("<I", hdr) + recs + OK)
         elif cmd == Cmd.TURBOSCAN_END:
             self.residents.pop(self._local.conn, None)
@@ -401,6 +406,8 @@ class FakeNgServer:
             "vals": vals,
             "first": dict(vals),
             "prev": {},
+            "keep_first": bool(flags & 0x20),
+            "keep_previous": bool(flags & 0x40),
         }
         c.sendall(struct.pack("<IQ", 1, len(vals)) + OK)
 
