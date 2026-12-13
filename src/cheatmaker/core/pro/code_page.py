@@ -10,7 +10,7 @@ that are on back before decoding (AC-6.2).
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import iced_x86 as ix
@@ -141,6 +141,21 @@ def aob(page: Page, ip: int, original: bool = False, sites: Iterable[Site] = ())
     return up.make_signature(code[ip - page.start :], ip).text()
 
 
+def _squash(text: str) -> str:
+    return "".join(text.split()).lower()
+
+
+def find_matches(haystacks: Sequence[str], query: str) -> list[int]:
+    """Indices of ``haystacks`` containing ``query`` (Code view Ctrl+F).
+
+    Case- and whitespace-insensitive, so ``rbx+0x8644``, ``[RBX + 0x8644]`` and the
+    bytes ``c5f25cc0`` / ``C5 F2 5C C0`` all match the way the user typed them."""
+    needle = _squash(query)
+    if not needle:
+        return []
+    return [k for k, hay in enumerate(haystacks) if needle in _squash(hay)]
+
+
 __all__ = [
     "CONTEXT",
     "PAGE_BYTES",
@@ -150,6 +165,7 @@ __all__ = [
     "Site",
     "aob",
     "cheat_sites",
+    "find_matches",
     "first_offset",
     "lines",
     "read_page",

@@ -7,7 +7,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from itertools import pairwise
 
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from cheatmaker.core.locker import NOP
@@ -109,6 +111,19 @@ class CodeTab(ProTab):
         self.hint.setWordWrap(True)
         self.safety_label = QLabel("")
         self.safety_label.setWordWrap(True)
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText(hints.FIND_PLACEHOLDER)
+        self.find_edit.setToolTip(hints.FIND_TIP)
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_prev_btn = QPushButton(hints.FIND_PREV)
+        self.find_next_btn = QPushButton(hints.FIND_NEXT)
+        self.find_count = QLabel("")
+        self.find_close_btn = QPushButton("✕")
+        self.find_close_btn.setFlat(True)
+        self.find_close_btn.setMaximumWidth(28)
+        self.find_bar = QWidget()
+        self.matches: list[int] = []
+        self._match_pos = -1
 
         top = QHBoxLayout()
         for w in (self.back_btn, self.forward_btn):
@@ -134,6 +149,13 @@ class CodeTab(ProTab):
         lay = QVBoxLayout(self.body)
         lay.addWidget(self.hint)
         lay.addLayout(top)
+        find_lay = QHBoxLayout(self.find_bar)
+        find_lay.setContentsMargins(0, 0, 0, 0)
+        find_lay.addWidget(self.find_edit, 1)
+        for w in (self.find_count, self.find_prev_btn, self.find_next_btn, self.find_close_btn):
+            find_lay.addWidget(w)
+        self.find_bar.setVisible(False)
+        lay.addWidget(self.find_bar)
         lay.addWidget(self.table, 1)
         lay.addWidget(self.safety_label)
         lay.addLayout(edit_actions)
@@ -157,6 +179,22 @@ class CodeTab(ProTab):
         self.access_btn.clicked.connect(self._sample)
         copying.install_copy_shortcut(self.table, self.copy_disassembly)
         copying.bind_context_menu(self.table, self._build_menu)
+        self.find_edit.textChanged.connect(lambda _t: self._refind(keep_position=False))
+        self.find_edit.returnPressed.connect(self.find_next)
+        self.find_next_btn.clicked.connect(self.find_next)
+        self.find_prev_btn.clicked.connect(self.find_prev)
+        self.find_close_btn.clicked.connect(self.close_find)
+        for seq, slot in (
+            (QKeySequence.StandardKey.Find, self.open_find),
+            (QKeySequence.StandardKey.FindNext, self.find_next),
+            (QKeySequence.StandardKey.FindPrevious, self.find_prev),
+        ):
+            sc = QShortcut(seq, self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(slot)
+        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.find_bar)
+        esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc.activated.connect(self.close_find)
         ctl.cheats_changed.connect(self.reload)
         self._update_buttons()
 
@@ -226,6 +264,89 @@ class CodeTab(ProTab):
         if 0 <= row < len(self.rows) and self.rows[row].target is not None:
             self.go(self.rows[row].target)
 
+    # -- find (Ctrl+F) -------------------------------------------------------------------------
+    def open_find(self) -> None:
+        self.find_bar.setVisible(True)
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+        self._refind(keep_position=True)
+
+    def close_find(self) -> None:
+        self.find_bar.setVisible(False)
+        self.table.setFocus()
+
+    def _haystacks(self) -> list[str]:
+        game = self.game
+        return [
+            f"{place_text(ln.ip, game)} {ln.ip:#x} {ln.raw.hex(' ')} {ln.text}" for ln in self.rows
+        ]
+
+    def _refind(self, keep_position: bool) -> None:
+        self.matches = cp.find_matches(self._haystacks(), self.find_edit.text())
+        picked = self._selected_indices()
+        current = picked[0] if picked else -1
+        if keep_position or not self.matches:
+            self._match_pos = self.matches.index(current) if current in self.matches else -1
+        else:
+            # typing: jump to the first match at or after the selected row
+            after = [i for i, row in enumerate(self.matches) if row >= max(current, 0)]
+            self._goto_match(after[0] if after else 0)
+            return
+        self._update_find_label()
+
+    def _goto_match(self, pos: int) -> None:
+        if not self.matches:
+            self._match_pos = -1
+            self._update_find_label()
+            return
+        self._match_pos = pos % len(self.matches)
+        row = self.matches[self._match_pos]
+        self.table.selectRow(row)
+        self.table.scrollToItem(
+            self.table.item(row, COL_TEXT), QAbstractItemView.ScrollHint.PositionAtCenter
+        )
+        self._update_find_label()
+
+    def find_next(self) -> None:
+        if self.find_bar.isHidden():
+            self.open_find()
+        if not self.matches:
+            self._refind(keep_position=True)
+            if not self.matches:
+                return
+        picked = self._selected_indices()
+        current = picked[0] if picked else -1
+        nxt = [i for i, row in enumerate(self.matches) if row > current]
+        self._goto_match(nxt[0] if nxt else 0)
+
+    def find_prev(self) -> None:
+        if self.find_bar.isHidden():
+            self.open_find()
+        if not self.matches:
+            self._refind(keep_position=True)
+            if not self.matches:
+                return
+        picked = self._selected_indices()
+        current = picked[0] if picked else len(self.rows)
+        prev = [i for i, row in enumerate(self.matches) if row < current]
+        self._goto_match(prev[-1] if prev else len(self.matches) - 1)
+
+    def _update_find_label(self) -> None:
+        n = len(self.matches)
+        has_query = bool(self.find_edit.text().strip())
+        self.find_next_btn.setEnabled(n > 0)
+        self.find_prev_btn.setEnabled(n > 0)
+        if not has_query:
+            self.find_count.setText("")
+            self.find_count.setStyleSheet("")
+        elif n == 0:
+            self.find_count.setText(hints.FIND_NONE)
+            self.find_count.setStyleSheet("color: #b00000;")
+        else:
+            i = self._match_pos + 1 if self._match_pos >= 0 else 0
+            self.find_count.setText(hints.FIND_COUNT.format(i=i if i else "-", n=n))
+            self.find_count.setStyleSheet("")
+
     # -- the page ------------------------------------------------------------------------------
     def sites(self) -> list[cp.Site]:
         cf, game = self.ctl.cheat_file, self.game
@@ -266,6 +387,8 @@ class CodeTab(ProTab):
             self.table.scrollToItem(
                 self.table.item(selected, 0), QAbstractItemView.ScrollHint.PositionAtCenter
             )
+        if not self.find_bar.isHidden():
+            self._refind(keep_position=True)
         self._update_buttons()
 
     def _selected_indices(self) -> list[int]:

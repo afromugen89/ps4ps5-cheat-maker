@@ -62,6 +62,21 @@ def format_instructions(instructions: Sequence[str]) -> str:
     return "\n".join(line for line in instructions if line)
 
 
+def format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """Format a header row plus data rows as space-aligned columns for Notepad / chat."""
+    if not rows:
+        return ""
+    ncols = max(len(headers), *(len(r) for r in rows))
+    grid = [list(headers) + [""] * (ncols - len(headers))]
+    grid += [list(r) + [""] * (ncols - len(r)) for r in rows]
+    widths = [max(len(line[c]) for line in grid) for c in range(ncols)]
+    out = [
+        "  ".join(cell.ljust(widths[c]) for c, cell in enumerate(line)).rstrip() for line in grid
+    ]
+    out.insert(1, "  ".join("-" * w for w in widths))
+    return "\n".join(out)
+
+
 def format_registers_block(registers: dict[str, int] | Sequence[tuple[str, int]]) -> str:
     """Format named 64-bit register values into a readable plain-text block."""
     items = list(registers.items()) if isinstance(registers, dict) else list(registers)
