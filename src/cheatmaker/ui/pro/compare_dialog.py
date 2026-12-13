@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -89,7 +91,7 @@ class ObjectCompareDialog(QDialog):
         self.table.setHorizontalHeaderLabels(["Offset", "Player (hex)", "Player (int / float)"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setFont(mono())
 
         self.snippet_view = QPlainTextEdit()
@@ -98,6 +100,7 @@ class ObjectCompareDialog(QDialog):
         self.snippet_view.setMaximumHeight(180)
 
         self.copy_btn = QPushButton(hints.COMPARE_COPY)
+        self.copy_table_btn = QPushButton(hints.COMPARE_COPY_TABLE)
         self.use_btn = QPushButton(hints.COMPARE_USE)
         self.close_btn = QPushButton("Close")
 
@@ -115,6 +118,7 @@ class ObjectCompareDialog(QDialog):
 
         btns = QHBoxLayout()
         btns.addWidget(self.copy_btn)
+        btns.addWidget(self.copy_table_btn)
         btns.addStretch(1)
         btns.addWidget(self.use_btn)
         btns.addWidget(self.close_btn)
@@ -136,6 +140,9 @@ class ObjectCompareDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._update_snippet)
         self.reg_edit.textChanged.connect(lambda _t: self._update_snippet())
         self.copy_btn.clicked.connect(self.copy_condition)
+        self.copy_table_btn.clicked.connect(self.copy_table)
+        copying.install_copy_shortcut(self.table, self.copy_rows)
+        copying.bind_context_menu(self.table, self._build_menu)
         self.use_btn.clicked.connect(self.use_condition)
         self.close_btn.clicked.connect(self.reject)
 
@@ -253,6 +260,7 @@ class ObjectCompareDialog(QDialog):
             valid_reg = False
         has_snippet = field is not None and valid_reg
         self.copy_btn.setEnabled(has_snippet)
+        self.copy_table_btn.setEnabled(bool(self.visible_rows))
         self.use_btn.setEnabled(has_snippet)
 
     def copy_condition(self) -> None:
@@ -273,3 +281,56 @@ class ObjectCompareDialog(QDialog):
             return
         self.on_use_condition(reg, field.offset, field.player_u32)
         self.accept()
+
+    # -- copying the table -----------------------------------------------------------------------
+    def _headers(self) -> list[str]:
+        model = self.table.model()
+        return [
+            str(model.headerData(c, Qt.Orientation.Horizontal) or "")
+            for c in range(self.table.columnCount())
+        ]
+
+    def _row_cells(self, r: int) -> list[str]:
+        cells = []
+        for c in range(self.table.columnCount()):
+            item = self.table.item(r, c)
+            cells.append(item.text() if item is not None else "")
+        return cells
+
+    def _selected_row_indices(self) -> list[int]:
+        rows = {i.row() for i in self.table.selectionModel().selectedRows()}
+        return sorted(r for r in rows if r < self.table.rowCount())
+
+    def table_text(self, rows: Sequence[int] | None = None) -> str:
+        """The table (or ``rows`` of it) as aligned plain text, headed by the summary."""
+        picked = range(self.table.rowCount()) if rows is None else rows
+        body = copying.format_table(self._headers(), [self._row_cells(r) for r in picked])
+        if not body:
+            return ""
+        summary = self.status.text().strip()
+        return f"{summary}\n{body}" if summary else body
+
+    def copy_table(self) -> None:
+        text = self.table_text()
+        if copying.copy_text(text):
+            self.msgs.say(hints.COPIED_LINES.format(n=self.table.rowCount()))
+        else:
+            self.msgs.say(hints.COPIED_NOTHING)
+
+    def copy_rows(self) -> None:
+        rows = self._selected_row_indices()
+        if not rows:
+            self.msgs.say(hints.COPIED_NOTHING)
+            return
+        if copying.copy_text(self.table_text(rows)):
+            self.msgs.say(hints.COPIED_LINES.format(n=len(rows)))
+
+    def _build_menu(self, menu: QMenu) -> None:
+        if not self.visible_rows:
+            return
+        act_rows = menu.addAction(hints.COPY_ROWS, self.copy_rows)
+        act_rows.setEnabled(bool(self._selected_row_indices()))
+        menu.addAction(hints.COPY_TABLE, self.copy_table)
+        menu.addSeparator()
+        act_cond = menu.addAction(hints.COMPARE_COPY, self.copy_condition)
+        act_cond.setEnabled(self.copy_btn.isEnabled())

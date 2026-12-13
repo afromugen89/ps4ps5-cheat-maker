@@ -833,6 +833,10 @@ and the other way round, and each side says so.
     **Ctrl+C**) for **Copy disassembly**, **Copy instructions only**, **Copy address** /
     **Copy addresses**, **Copy bytes**, and **Copy AOB** (wildcards on changing
     addresses).
+  - **Ctrl+F** opens a find bar over the page: type a mnemonic, operand, address or bytes
+    (case and spaces don't matter, so `rbx+0x8644` finds `vmovss [rbx+0x8644], xmm0`).
+    **Enter** / **F3** jumps to the next match, **Shift+F3** to the previous one (both
+    wrap), **Esc** closes it. It searches the 256 instructions shown.
   - **Test NOP** temporarily NOPs a single instruction or a contiguous block in live
     memory so you can verify the effect right away, then press **Restore test** or **Keep
     test as cheat** (prompts before touching `Risky` or `Dangerous` instructions).
@@ -886,6 +890,9 @@ matching objects are collected. When 2 or more distinct objects are captured, pr
 **Compare objects...** to compare 4-byte fields across the first `0x200` bytes with
 player-unique fields listed first; press **Use as condition** to insert a player-only
 check straight into your open cave (or **Copy condition** to copy it to the clipboard).
+**Copy table** (or right-click **Copy whole table**) copies every visible row as aligned
+text with the header and player address; select rows and press **Ctrl+C** (or **Copy
+rows**) to copy just those.
 The hook comes out at the end. While it runs, the Player only collect (Lock it, Make it
 work, Find it again, Bring them over) can't start: it says the sampler is using the space
 it needs. Wait for the sample to end, or stop it. If the game has no spare room for the
